@@ -1,0 +1,14 @@
+[
+  {
+    "name": "Alex",
+    "email": "alex@example.com",
+    "role": "admin",
+    "templateSheets": ["Alex oatmeal", "Alex no oatmeal"],
+    "macroTargets": { "calories": 2100, "protein": 150, "carbs": 220, "fat": 65 }
+  },
+  {
+    "name": "Sam",
+    "email": "sam@example.com",
+    "templateSheets": ["Sam", "Sam no oatmeal"]
+  }
+]

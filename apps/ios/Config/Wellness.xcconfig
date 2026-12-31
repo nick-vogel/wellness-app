@@ -1,0 +1,16 @@
+// The three settings that make a build of the app yours. The project reads
+// them for every target and configuration.
+//
+// DEVELOPMENT_TEAM: your Apple Developer team ID (Membership details on
+// developer.apple.com). Automatic signing uses it.
+// WELLNESS_BUNDLE_ID: the app's bundle ID. The tests take it with ".tests".
+// WELLNESS_DOMAIN: the one domain the site and cms are served on. A Release
+// build talks to https:// plus this domain, and passkeys are tied to it.
+//
+// The site must vouch for the app at the same domain: set APPLE_APP_ID on the
+// site's server to DEVELOPMENT_TEAM.WELLNESS_BUNDLE_ID.
+//
+// Write the domain without a scheme: "//" starts a comment in this file.
+DEVELOPMENT_TEAM = YOURTEAMID
+WELLNESS_BUNDLE_ID = com.example.wellness
+WELLNESS_DOMAIN = wellness.example.com

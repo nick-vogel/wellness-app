@@ -1,0 +1,29 @@
+# Apply to docker build context (monorepo root) for both apps.
+
+**/node_modules
+**/.next
+**/.output
+**/dist
+**/.turbo
+**/.cache
+**/.tanstack
+
+# Local env files - secrets injected at runtime by the orchestrator.
+**/.env*
+!**/.env.example
+
+# VCS + editor noise
+.git
+.gitignore
+.github
+**/.DS_Store
+**/.vscode
+**/.idea
+
+# Tests / playwright artifacts
+**/test-results
+**/playwright-report
+**/coverage
+
+# Project docs and source spreadsheets (not needed in images)
+docs

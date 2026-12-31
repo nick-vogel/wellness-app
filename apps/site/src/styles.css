@@ -1,0 +1,7 @@
+@import "tailwindcss";
+
+/* Indigo scheme: near-white canvas with a whisper of indigo; the raised
+   surfaces (cards, buttons) carry the light indigo instead. */
+body {
+  background-color: color-mix(in oklab, var(--color-indigo-50) 40%, white);
+}

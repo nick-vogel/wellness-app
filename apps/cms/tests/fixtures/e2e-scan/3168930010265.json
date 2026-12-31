@@ -1,0 +1,14 @@
+{
+  "status": 1,
+  "product": {
+    "product_name": "001 Cruesly",
+    "serving_size": "45 g",
+    "nutriments": {
+      "energy-kcal_100g": 462,
+      "proteins_100g": 10,
+      "carbohydrates_100g": 60,
+      "fat_100g": 20,
+      "fiber_100g": 10
+    }
+  }
+}

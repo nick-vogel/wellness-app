@@ -1,0 +1,27 @@
+{
+  "status": 1,
+  "product": {
+    "product_name": "104 Heuristic Flakes",
+    "serving_size": "37 g",
+    "nutriments": {
+      "energy-kcal_100g": 462,
+      "proteins_100g": 10,
+      "carbohydrates_100g": 60,
+      "fat_100g": 20,
+      "fiber_100g": 10
+    },
+    "allergens_tags": [],
+    "traces_tags": [],
+    "ingredients": [
+      {
+        "id": "en:milled-corn"
+      },
+      {
+        "id": "en:sugar"
+      },
+      {
+        "id": "en:malt-flavouring"
+      }
+    ]
+  }
+}

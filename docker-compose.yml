@@ -1,0 +1,100 @@
+# The whole app on one machine: Postgres, the cms, the site, and Caddy in
+# front routing paths between the two apps on one origin. `docker compose up`
+# builds both images, applies the database migrations, seeds the household
+# named by SEED_DATA_DIR (the demo one by default) and serves on PUBLIC_URL.
+#
+# Postgres is also published on localhost:5433 with the user and password
+# below, which is where the cms test suites and local dev expect it.
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wellness
+      POSTGRES_PASSWORD: wellness
+      POSTGRES_DB: wellness
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wellness -d wellness"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  cms:
+    build:
+      context: .
+      dockerfile: apps/cms/Dockerfile
+    restart: unless-stopped
+    environment: &cms-env
+      DATABASE_URL: postgresql://wellness:wellness@postgres:5432/wellness
+      PAYLOAD_SECRET: ${PAYLOAD_SECRET:?Set PAYLOAD_SECRET in .env (openssl rand -hex 32)}
+      PUBLIC_SITE_URL: ${PUBLIC_URL:-http://localhost:8080}
+      PUBLIC_CMS_URL: ${PUBLIC_URL:-http://localhost:8080}
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+
+  # Runs once per `up`, then exits: migrations, then the seeds. Every seed
+  # skips or updates what is already there, so a second run changes nothing.
+  setup:
+    build:
+      context: .
+      dockerfile: apps/cms/Dockerfile
+    environment:
+      <<: *cms-env
+      SEED_DATA_DIR: ${SEED_DATA_DIR:-seed-demo}
+    command:
+      - sh
+      - -c
+      - pnpm payload migrate && pnpm seed:users && pnpm seed:nutrition && pnpm seed:workouts
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  site:
+    build:
+      context: .
+      # The site's own Dockerfile copies an .output built outside the image
+      # (in CI). This builds it inside instead.
+      dockerfile_inline: |
+        FROM node:22.24.0-alpine AS build
+        RUN corepack enable && corepack prepare pnpm@10.13.1 --activate
+        WORKDIR /repo
+        COPY pnpm-workspace.yaml .npmrc ./
+        COPY packages/types packages/types
+        # The site imports a few shared modules from the cms source by path.
+        COPY apps/cms/src apps/cms/src
+        COPY apps/site apps/site
+        WORKDIR /repo/apps/site
+        RUN pnpm install --frozen-lockfile && pnpm build
+
+        FROM node:22.24.0-alpine
+        WORKDIR /app
+        ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
+        COPY --from=build --chown=node:node /repo/apps/site/.output ./.output
+        USER node
+        CMD ["node", ".output/server/index.mjs"]
+    restart: unless-stopped
+    environment:
+      PAYLOAD_URL: http://cms:3000
+      PUBLIC_SITE_URL: ${PUBLIC_URL:-http://localhost:8080}
+      APPLE_APP_ID: ${APPLE_APP_ID:-}
+    depends_on:
+      - cms
+
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - cms
+      - site
+
+volumes:
+  pgdata:

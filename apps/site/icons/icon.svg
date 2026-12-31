@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- The installed-app icon. Same bird as favicon.svg, with two differences that
+       are the whole reason this file exists separately.
+
+       1. FULL BLEED, no rounded corners. iOS and Android apply their own mask to
+          a home-screen icon. Handing them the favicon's rx="7" corners means the
+          platform rounds an already-rounded square and fills what is left with
+          black, which is what "the logo doesn't show" looked like on the phone.
+       2. The bird is scaled to 82% and re-centred, so the beak (which reaches
+          x=29.6 in the favicon) sits clear of the corner radius the platform is
+          about to cut. -->
+  <rect width="32" height="32" fill="#4f46e5"/>
+  <g transform="translate(16 16) scale(0.82) translate(-16.55 -15.85)">
+    <!-- tail -->
+    <path d="M9.5 17 L3.5 12.5 L8 20 Z" fill="#c7d2fe"/>
+    <!-- body -->
+    <circle cx="15.5" cy="18" r="8.5" fill="#ffffff"/>
+    <!-- head -->
+    <circle cx="20.5" cy="11" r="5.8" fill="#ffffff"/>
+    <!-- beak -->
+    <path d="M25.6 9.6 L29.6 11.2 L25.6 12.8 Z" fill="#fbbf24"/>
+    <!-- wing -->
+    <ellipse cx="13.2" cy="18.5" rx="4.6" ry="3.4" fill="#c7d2fe" transform="rotate(-24 13.2 18.5)"/>
+    <!-- eye -->
+    <circle cx="21.8" cy="10.4" r="1.15" fill="#312e81"/>
+  </g>
+</svg>

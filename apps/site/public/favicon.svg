@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" rx="7" fill="#4f46e5"/>
+  <!-- tail -->
+  <path d="M9.5 17 L3.5 12.5 L8 20 Z" fill="#c7d2fe"/>
+  <!-- body -->
+  <circle cx="15.5" cy="18" r="8.5" fill="#ffffff"/>
+  <!-- head -->
+  <circle cx="20.5" cy="11" r="5.8" fill="#ffffff"/>
+  <!-- beak -->
+  <path d="M25.6 9.6 L29.6 11.2 L25.6 12.8 Z" fill="#fbbf24"/>
+  <!-- wing -->
+  <ellipse cx="13.2" cy="18.5" rx="4.6" ry="3.4" fill="#c7d2fe" transform="rotate(-24 13.2 18.5)"/>
+  <!-- eye -->
+  <circle cx="21.8" cy="10.4" r="1.15" fill="#312e81"/>
+</svg>

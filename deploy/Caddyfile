@@ -1,0 +1,12 @@
+# One origin, two apps. The cms owns /admin, /api and /_next (its admin
+# assets); the site owns everything else. The site must never define a route
+# under /api, or this split sends it to the cms.
+:80 {
+	@cms path /admin /admin/* /api /api/* /_next /_next/*
+	handle @cms {
+		reverse_proxy cms:3000
+	}
+	handle {
+		reverse_proxy site:3000
+	}
+}

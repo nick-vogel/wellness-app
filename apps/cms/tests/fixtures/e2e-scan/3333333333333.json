@@ -1,0 +1,19 @@
+{
+  "status": 1,
+  "product": {
+    "product_name": "007 Picker Bar",
+    "serving_size": "50 g",
+    "nutriments": {
+      "energy-kcal_100g": 400,
+      "proteins_100g": 8,
+      "carbohydrates_100g": 60,
+      "fat_100g": 12
+    },
+    "allergens_tags": [
+      "en:gluten"
+    ],
+    "traces_tags": [
+      "en:milk"
+    ]
+  }
+}

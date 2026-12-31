@@ -1,0 +1,83 @@
+{
+  "name": "@wellness/cms",
+  "version": "1.0.0",
+  "description": "Wellness cms: Payload admin + REST API",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "cross-env NODE_OPTIONS=\"--no-deprecation --max-old-space-size=8000\" next build",
+    "build:local": "node ../../scripts/with-env.mjs cms build",
+    "dev": "node ../../scripts/with-env.mjs cms dev",
+    "devsafe": "rm -rf .next && node ../../scripts/with-env.mjs cms dev",
+    "generate:importmap": "node ../../scripts/with-env.mjs cms generate:importmap",
+    "generate:types": "node ../../scripts/with-env.mjs cms generate:types && cp src/payload-types.ts ../../packages/types/payload-types.d.ts",
+    "lint": "cross-env NODE_OPTIONS=--no-deprecation eslint .",
+    "typecheck": "tsc --noEmit",
+    "payload": "cross-env NODE_OPTIONS=--no-deprecation payload",
+    "migrate:create": "node ../../scripts/with-env.mjs cms migrate:create",
+    "start": "cross-env NODE_OPTIONS=--no-deprecation next start",
+    "start:local": "node ../../scripts/with-env.mjs cms start",
+    "test": "pnpm run test:unit && pnpm run test:int && pnpm run test:e2e",
+    "test:e2e": "node ../../scripts/with-env.mjs cms test:e2e",
+    "pretest:int": "node scripts/reset-test-db.mjs",
+    "test:int": "cross-env NODE_OPTIONS=--no-deprecation vitest run --config ./vitest.config.mts",
+    "seed:users": "cross-env NODE_OPTIONS=--no-deprecation payload run src/seed/users.ts --use-swc",
+    "enroll": "cross-env NODE_OPTIONS=--no-deprecation payload run src/scripts/issue-enrollment.ts --use-swc",
+    "test:unit": "cross-env NODE_OPTIONS=--no-deprecation vitest run --config ./vitest.unit.config.mts",
+    "seed:nutrition": "cross-env NODE_OPTIONS=--no-deprecation payload run src/seed/nutrition.ts --use-swc",
+    "backfill:grams": "cross-env NODE_OPTIONS=--no-deprecation payload run src/scripts/backfill-grams.ts --use-swc",
+    "verify:nutrition": "cross-env NODE_OPTIONS=--no-deprecation payload run src/seed/verify-nutrition.ts --use-swc",
+    "seed:workouts": "cross-env NODE_OPTIONS=--no-deprecation payload run src/seed/workouts.ts --use-swc",
+    "verify:workouts": "cross-env NODE_OPTIONS=--no-deprecation payload run src/seed/verify-workouts.ts --use-swc",
+    "build:demo-data": "node seed-demo/build.mjs",
+    "build:icons": "node scripts/build-icons.mjs",
+    "gate": "node ../../scripts/with-env.mjs cms gate"
+  },
+  "dependencies": {
+    "@payloadcms/db-postgres": "3.97.0",
+    "@payloadcms/next": "3.97.0",
+    "@payloadcms/richtext-lexical": "3.97.0",
+    "@payloadcms/ui": "3.97.0",
+    "@simplewebauthn/browser": "^13.3.0",
+    "@simplewebauthn/server": "^13.3.2",
+    "cross-env": "^7.0.3",
+    "dotenv": "16.4.7",
+    "graphql": "^16.8.1",
+    "jose": "^6.2.3",
+    "next": "16.5.2",
+    "payload": "3.97.0",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.2",
+    "@swc-node/register": "^1.11.1",
+    "@testing-library/react": "16.3.0",
+    "@types/node": "22.19.9",
+    "@types/pg": "^8.20.0",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "4.5.2",
+    "eslint": "^9.16.0",
+    "eslint-config-next": "16.5.2",
+    "jsdom": "28.0.0",
+    "pg": "^8.16.0",
+    "prettier": "^3.4.2",
+    "tsx": "4.22.4",
+    "typescript": "5.7.3",
+    "vite-tsconfig-paths": "6.0.5",
+    "vitest": "4.0.18"
+  },
+  "engines": {
+    "node": "^22.23.5 || ^24.22.3 || >=26.13.1",
+    "pnpm": "^9 || ^10 || ^11"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "sharp",
+      "esbuild",
+      "unrs-resolver"
+    ]
+  }
+}

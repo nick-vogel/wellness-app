@@ -1,0 +1,11 @@
+# Per-Dockerfile ignore for apps/site/Dockerfile. BuildKit picks this up
+# instead of the root .dockerignore. The site image is built from a prebuilt
+# .output/ produced outside the image, so exclude everything except that.
+
+# Everything except the prebuilt Nitro output
+*
+!apps/site/.output
+
+# Secrets must never enter the image
+**/.env*
+!**/.env.example
