@@ -129,9 +129,14 @@ For the iPhone app, see `apps/ios/README.md`.
 
 `.github/workflows/build-and-deploy.yml` is the original project's pipeline.
 The jobs at the top (lint, typecheck, unit and integration tests) work for any
-copy. From the comment that says "Replace from here down", it deploys the
-original install, through its own Docker Hub account, Dokploy webhooks and a
-Tailscale tunnel to its database. Replace those jobs with your own deploy.
+copy, and run on every pull request and every push. From the comment that says
+"Replace from here down", it deploys the original install, through its own
+Docker Hub account, Dokploy webhooks and a Tailscale tunnel to its database.
+Those jobs are off unless the repository variable `DEPLOY_ENABLED` is `true`,
+so a copy with none of their secrets stays green. Replace them with your own
+deploy, and set `DEPLOY_ENABLED` to `true` in the repo's Actions variables to
+turn it on. With it on, the tests run on pull requests only, because main is
+then expected to take only merges of pull requests that already passed them.
 
 ## The iPhone app
 

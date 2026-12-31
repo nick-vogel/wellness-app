@@ -44,6 +44,11 @@ jobs:
       cms: ${{ steps.filter.outputs.cms }}
       site: ${{ steps.filter.outputs.site }}
     steps:
+      # A skipped deploy leaves the run green, so this annotation is the one
+      # trace on a run that a repo meant to deploy and did not.
+      - name: Note that deploys are off
+        if: vars.DEPLOY_ENABLED != 'true'
+        run: echo "::notice title=Deploys off::DEPLOY_ENABLED is not 'true' in this repo, so migrate, build-cms and build-site skip."
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dorny/paths-filter@d1c1ffe0248fe513906c8e24db8ea791d46f8590 # v3
         id: filter
@@ -87,11 +92,14 @@ jobs:
   # itself onto exactly that, so the suites run verbatim.
   test:
     name: Unit & integration tests
-    # PR-only: merge to main is fast-forward from a green PR, so re-running the
-    # suite on the push would bill the same minutes twice (Actions-minutes
-    # audit, 2026-07-13). Downstream jobs carry `!cancelled() && !failure()`
-    # so this being SKIPPED on push does not skip the deploy chain with it.
-    if: github.event_name == 'pull_request'
+    # PR-only in a repo that deploys: merge to main is fast-forward from a
+    # green PR, so re-running the suite on the push would bill the same minutes
+    # twice (Actions-minutes audit, 2026-07-13). Downstream jobs carry
+    # `!cancelled() && !failure()` so this being SKIPPED on push does not skip
+    # the deploy chain with it. A repo without DEPLOY_ENABLED (the public copy
+    # and its forks) runs it on every event instead: its main takes pushes
+    # that no PR tested, and this job is all its workflow checks (wellness#121).
+    if: github.event_name == 'pull_request' || vars.DEPLOY_ENABLED != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -217,6 +225,16 @@ jobs:
   # its database over Tailscale, push images to its Docker Hub, redeploy
   # through Dokploy webhooks and check its live domain.
   #
+  # They run only in a repo whose repository variable DEPLOY_ENABLED is
+  # `true`. Without it a push to main runs the tests and skips all three, so a
+  # copy that holds none of the secrets below stays green (wellness#121: the
+  # public copy's first push failed in migrate). The variable is the switch,
+  # not a secret check, because a job's `if` cannot read `secrets`. Every job
+  # that reads a deploy secret carries it: build-cms and build-site need
+  # migrate, but `!failure()` treats a skipped migrate as fine, so they would
+  # run without their own guard. Delete the variable and this repo stops
+  # deploying with every run still green; prod's build sha is the check.
+  #
   # Apply pending Payload migrations to PROD before the new images deploy,
   # over an ephemeral Tailscale node, with a pre-migrate pg_dump artifact as
   # the rollback point. Build jobs gate on this so a failed migration blocks
@@ -224,13 +242,14 @@ jobs:
   migrate:
     name: Migrate prod database
     needs: [test]
-    # `!cancelled() && !failure()` is load-bearing. `test` is PR-only, so on a
-    # push it is SKIPPED, and a skipped dependency skips its dependents by
-    # default - which would silently disable the entire deploy chain. These two
-    # checks override that while still refusing to deploy if the suite actually
-    # FAILED (on a PR run, where it does execute).
+    # `!cancelled() && !failure()` is load-bearing. In a repo that deploys,
+    # `test` is PR-only, so on a push it is SKIPPED, and a skipped dependency
+    # skips its dependents by default - which would silently disable the entire
+    # deploy chain. These two checks override that while still refusing to
+    # deploy if the suite actually FAILED (on a PR run, where it does execute).
+    # DEPLOY_ENABLED is the switch in the note above.
     if: >-
-      ${{ !cancelled() && !failure() &&
+      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     # This job hung for 360 min on 2026-07-09 (billed to GitHub's 6h default
@@ -240,7 +259,7 @@ jobs:
     #
     # SIZED TO THE EVIDENCE, not to a comfortable round number. Measured over
     # 2026-07-05..08-04, 18 successful runs: median 1.1 min, p95 1.4, max 1.5.
-    # The rule is cap ≈ 3x observed p95, because a cap is a BILL LIMITER — one
+    # The rule is cap ≈ 3x observed p95, because a cap is a BILL LIMITER: one
     # set 10x the median lets the next hang bill 10x before it trips. Re-measure
     # and re-set whenever the job's shape changes; a growing pg_dump is the
     # likely reason this creeps up.
@@ -318,10 +337,11 @@ jobs:
     name: Build & deploy cms
     needs: [changes, test, migrate]
     # See the note on `migrate`: !cancelled() && !failure() keeps this alive
-    # when the PR-only test job skips on a push, without letting a real
-    # failure (or a failed migrate) through to a deploy.
+    # when the test job skips on a push, without letting a real failure (or a
+    # failed migrate) through to a deploy. DEPLOY_ENABLED is repeated here
+    # because a skipped migrate does not stop this job.
     if: >-
-      ${{ !cancelled() && !failure() &&
+      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' &&
       ((github.event_name == 'push' && needs.changes.outputs.cms == 'true') ||
       (github.event_name == 'workflow_dispatch' && (inputs.service == 'cms' || inputs.service == 'both'))) }}
     runs-on: ubuntu-latest
@@ -389,7 +409,7 @@ jobs:
     needs: [changes, test, migrate]
     # See the note on `migrate`.
     if: >-
-      ${{ !cancelled() && !failure() &&
+      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' &&
       ((github.event_name == 'push' && needs.changes.outputs.site == 'true') ||
       (github.event_name == 'workflow_dispatch' && (inputs.service == 'site' || inputs.service == 'both'))) }}
     runs-on: ubuntu-latest
