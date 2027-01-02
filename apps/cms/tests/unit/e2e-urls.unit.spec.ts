@@ -2,16 +2,6 @@ import { describe, it, expect } from 'vitest'
 
 import { resolvePort, resolvePorts, splitDatabaseUrl } from '../e2e/helpers/urls'
 
-// Guards the pure parts of the e2e port and database seam
-// (`tests/e2e/helpers/urls.ts`).
-//
-// WHY THIS FILE EXISTS (#29). Before this seam, 3000, 3001 and `wellness_e2e`
-// were literals, so only ONE checkout on the machine could run the e2e suite at
-// a time. The failure mode of a BROKEN seam is worse than the literals were: a
-// bad override that quietly falls back to the default puts two lanes back on
-// one database, and the symptom is a flaky run rather than an error. Every
-// fallback path below is therefore pinned.
-
 describe('resolvePort: an override is used, or it is an error', () => {
   it('uses the fallback when the variable is not set', () => {
     expect(resolvePort('SITE_PORT', undefined, 3000)).toBe(3000)
@@ -25,8 +15,7 @@ describe('resolvePort: an override is used, or it is an error', () => {
     expect(resolvePort('SITE_PORT', '3100', 3000)).toBe(3100)
   })
 
-  // THE SILENT-COLLISION CASE. A typo must never fall back to the shared
-  // default, because that is exactly the collision this module removes.
+  // Falling back would put two lanes on one shared port, which reads as a flaky run.
   it('throws on a value that is not a number, rather than falling back', () => {
     expect(() => resolvePort('SITE_PORT', 'three thousand', 3000)).toThrow('SITE_PORT')
   })
@@ -67,10 +56,6 @@ describe('resolvePorts: the two servers need two ports', () => {
 
 describe('splitDatabaseUrl: global-setup DROPs whatever this returns', () => {
   const DEFAULT = 'postgresql://wellness:wellness@localhost:5433/wellness_e2e'
-
-  it('reads the database name out of the connection string', () => {
-    expect(splitDatabaseUrl(DEFAULT).database).toBe('wellness_e2e')
-  })
 
   it('points the admin connection at the maintenance database', () => {
     expect(splitDatabaseUrl(DEFAULT).adminUrl).toContain('/postgres')

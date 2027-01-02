@@ -12,9 +12,8 @@ struct HealthKitDailyTotalsSource: DailyTotalsSource {
     /// Overlap (`options: []`) keeps samples spanning the window's opening
     /// midnight so the first day carries its full total; `merge` drops any
     /// spillover bucket from the day before `windowStart`.
-    static func samplePredicate(from start: Date, through end: Date, calendar: Calendar) -> NSPredicate {
-        let windowStart = calendar.startOfDay(for: start)
-        return HKQuery.predicateForSamples(withStart: windowStart, end: end, options: [])
+    static func samplePredicate(from windowStart: Date, through end: Date) -> NSPredicate {
+        HKQuery.predicateForSamples(withStart: windowStart, end: end, options: [])
     }
 
     func dailyTotals(
@@ -24,6 +23,7 @@ struct HealthKitDailyTotalsSource: DailyTotalsSource {
         timeZone: TimeZone
     ) async throws(HealthSourceError) -> [DailyTotal] {
         let calendar = DailyTotalsWindow.calendar(for: timeZone)
+        // Seven days back can be 01:00, where clocks change at midnight.
         let energyWindowStart = calendar.startOfDay(for: activeEnergyStart)
         let stepsWindowStart = calendar.startOfDay(for: stepsStart)
         let anchorDate = DailyTotalsWindow.anchorDate(for: end, timeZone: timeZone)
@@ -32,13 +32,13 @@ struct HealthKitDailyTotalsSource: DailyTotalsSource {
             let energyBuckets = try await cumulativeDailyBuckets(
                 type: HKQuantityType(.activeEnergyBurned),
                 unit: .kilocalorie(),
-                predicate: Self.samplePredicate(from: energyWindowStart, through: end, calendar: calendar),
+                predicate: Self.samplePredicate(from: energyWindowStart, through: end),
                 anchorDate: anchorDate
             )
             let stepBuckets = try await cumulativeDailyBuckets(
                 type: HKQuantityType(.stepCount),
                 unit: .count(),
-                predicate: Self.samplePredicate(from: stepsWindowStart, through: end, calendar: calendar),
+                predicate: Self.samplePredicate(from: stepsWindowStart, through: end),
                 anchorDate: anchorDate
             )
             return DailyTotalsAggregator.merge(

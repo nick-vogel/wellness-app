@@ -9,3 +9,7 @@ export const rpName = 'Wellness'
 export const rpID = new URL(siteUrl).hostname
 export const expectedOrigins = [...new Set([new URL(siteUrl).origin, new URL(cmsUrl).origin])]
 export const publicSiteUrl = siteUrl
+
+// From the public address, not NODE_ENV: a self-hosted copy runs a production
+// build on http://localhost, where not every browser takes a Secure cookie.
+export const secureCookies = new URL(siteUrl).protocol === 'https:'

@@ -2,11 +2,10 @@ name: Build and Deploy
 
 on:
   push:
-    # main alone deploys (the feat/wellness bootstrap entry was removed when
-    # the project PR merged).
+    # main alone deploys.
     branches: [main]
-  # PRs run the changes + test jobs only: merge IS the deploy here, so red
-  # must surface before merge, not on the deploy path (become-u lesson).
+  # PRs run the changes, test and cms-image jobs only: merge IS the deploy
+  # here, so red must surface before merge, not on the deploy path.
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -43,6 +42,7 @@ jobs:
     outputs:
       cms: ${{ steps.filter.outputs.cms }}
       site: ${{ steps.filter.outputs.site }}
+      cms-image: ${{ steps.filter.outputs.cms-image }}
     steps:
       # A skipped deploy leaves the run green, so this annotation is the one
       # trace on a run that a repo meant to deploy and did not.
@@ -60,10 +60,9 @@ jobs:
               - '.npmrc'
               - '.dockerignore'
             # A REBUILD HERE MEANS A PRODUCTION REDEPLOY, so this must list only
-            # what can actually reach the running app. `apps/cms/**` did not: it
-            # swept in `tests/` and the test harness in `scripts/`, so editing a
-            # single e2e spec triggered a full CMS rebuild AND redeploy. That is
-            # Actions minutes spent to ship a byte-identical app.
+            # what can actually reach the running app. `apps/cms/**` would also
+            # take `tests/` and `scripts/`, and redeploy a byte-identical app for
+            # an edited spec.
             #
             # NOT done with a `!tests/**` negation: paths-filter matches with "at
             # least one pattern" (OR), so a negation matches every file that ISN'T
@@ -85,11 +84,25 @@ jobs:
             site:
               - *shared
               - 'apps/site/**'
+              # The site bundles modules from here. The whole folder, because a
+              # missed deploy costs more than an extra one;
+              # scripts/lib/site-deploy-filter.test.mjs fails when the site runs
+              # a cms file that no pattern here matches.
+              - 'apps/cms/src/lib/**'
+              - '.github/workflows/build-and-deploy.yml'
+            # Deploys nothing: it decides when a PR builds the cms image. Wider
+            # than `cms`, because the image copies all of apps/cms and
+            # `next build` type-checks the tests in it.
+            # scripts/lib/cms-image-filter.test.mjs fails when the Dockerfile
+            # copies a path that no pattern here matches.
+            cms-image:
+              - *shared
+              - 'apps/cms/**'
               - '.github/workflows/build-and-deploy.yml'
 
-  # The whole local harness (test.env, reset-test-db.mjs, playwright config)
-  # hardcodes wellness:wellness@localhost:5433 - the service below maps
-  # itself onto exactly that, so the suites run verbatim.
+  # The whole local harness (test.env, test-databases.mjs, playwright config)
+  # hardcodes wellness:wellness@localhost:5433 - the Postgres started below
+  # maps itself onto exactly that, so the suites run verbatim.
   test:
     name: Unit & integration tests
     # PR-only in a repo that deploys: merge to main is fast-forward from a
@@ -98,28 +111,34 @@ jobs:
     # `!cancelled() && !failure()` so this being SKIPPED on push does not skip
     # the deploy chain with it. A repo without DEPLOY_ENABLED (the public copy
     # and its forks) runs it on every event instead: its main takes pushes
-    # that no PR tested, and this job is all its workflow checks (wellness#121).
+    # that no PR tested, and this job is all a push there checks (wellness#121).
     if: github.event_name == 'pull_request' || vars.DEPLOY_ENABLED != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        # Docker Hub anonymous pulls 429 from GitHub-hosted runners (this
-        # PR's first run, 2026-12-16). public.ecr.aws mirrors the official
-        # library image, same tag.
-        image: public.ecr.aws/docker/library/postgres:18-alpine
-        env:
-          POSTGRES_USER: wellness
-          POSTGRES_PASSWORD: wellness
-          POSTGRES_DB: wellness
-        ports: ['5433:5432']
-        options: >-
-          --health-cmd "pg_isready -U wellness"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      # A step and not a `services:` container, because a service pulls from one
+      # registry and both have refused this job: public.ecr.aws gives anonymous
+      # pulls 500 GB a month ("Data limit exceeded"), and Docker Hub answered 429
+      # once, though GitHub says its limit does not apply to hosted runners. No
+      # login: a fork has no credentials, and this job runs a PR's code.
+      # Postgres starts in the background, because nothing needs it before the
+      # integration tests. "Wait for Postgres" shows its log when it fails.
+      - name: Start Postgres
+        run: |
+          start() {
+            hub=postgres:18-alpine
+            ecr=public.ecr.aws/docker/library/postgres:18-alpine
+            for image in "$hub" "$ecr" "$hub" "$ecr"; do
+              docker pull --quiet "$image" && break
+              sleep 5
+            done
+            docker run --detach --name postgres --publish 5433:5432 \
+              --env POSTGRES_USER=wellness --env POSTGRES_PASSWORD=wellness \
+              --env POSTGRES_DB=wellness "$image"
+          }
+          start > "$RUNNER_TEMP/postgres.log" 2>&1 &
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -132,13 +151,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/cms/pnpm-lock.yaml
 
-      # The env wrapper (scripts/with-env.mjs) and its lib, on Node built-ins
-      # only: no install, no secrets repo, no sops. The tests that would decrypt
-      # stop before sops runs, or find no sops (eng-pipeline#55). Every step
-      # below runs bare, with no wrapper and no age key.
-      # Some script tests run a real secret scan and fail closed when gitleaks
-      # is missing, so the runner gets a pinned release, checked by its sha256
-      # from the release's checksums file.
+      # The private-words check runs a real secret scan and fails closed when
+      # gitleaks is missing, so the runner gets a pinned release, checked by its
+      # sha256 from the release's checksums file.
       - name: Install gitleaks
         env:
           GITLEAKS_VERSION: 8.30.1
@@ -149,32 +164,54 @@ jobs:
           sudo tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
           gitleaks version
 
-      - name: Env wrapper tests
+      # Before any install, because these use Node built-ins only. The runner has
+      # no secrets repo and no sops: the tests that would decrypt stop before
+      # sops runs.
+      - name: Script tests
         run: node --test "scripts/**/*.test.mjs"
+
+      # The second line: the code is public by now. The hook in a maintainer's
+      # clone runs this before the push, with the word list, which CI never has.
+      # The private repo holds what this refuses, and has the export instead.
+      - name: No secret, real address or file that never ships
+        if: hashFiles('scripts/export-public/export.mjs') == ''
+        run: node scripts/check-private.mjs
 
       - name: Install deps (cms)
         working-directory: apps/cms
         run: pnpm install --frozen-lockfile
 
-      # Lint was broken from the first commit until 2026-08-10 and nothing
-      # noticed, because no CI job ran it. A lint config is not unit-testable,
-      # so this step is its only executable regression check. Note it gates
-      # errors only: eslint exits 0 on warnings, and the cms config keeps a
-      # deliberate warning pool (unused-vars patterns, set-state-in-effect).
+      # The only check that the lint config itself works. It gates errors only:
+      # eslint exits 0 on warnings, and the cms config keeps a deliberate warning
+      # pool (unused-vars patterns, set-state-in-effect).
       - name: Lint
         working-directory: apps/cms
         run: pnpm run lint
 
-      # Same lesson as lint: CLAUDE.md always described this job as
-      # "typecheck, unit and integration", but no step ran tsc, and two type
-      # errors sat in a committed test file with CI green (found 2026-08-10).
       - name: Typecheck
         working-directory: apps/cms
         run: pnpm run typecheck
 
+      # The site's build does not typecheck, and it first runs after migrate has
+      # changed prod.
+      - name: Install deps (site)
+        working-directory: apps/site
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck (site)
+        working-directory: apps/site
+        run: pnpm typecheck
+
       - name: Unit tests
         working-directory: apps/cms
         run: pnpm test:unit
+
+      # Over TCP: the image's setup server answers on the socket only, and it
+      # stops again before the real one starts.
+      - name: Wait for Postgres
+        run: |
+          timeout 60 sh -c 'until docker exec postgres pg_isready -h localhost -U wellness 2>/dev/null; do sleep 1; done' ||
+            { cat "$RUNNER_TEMP/postgres.log"; exit 1; }
 
       - name: Integration tests
         working-directory: apps/cms
@@ -184,9 +221,8 @@ jobs:
       # migration files never execute in CI - the prod migrate job would be
       # their first run. This applies the full chain (initial -> expand ->
       # contract -> whatever lands next) to a fresh database exactly the way
-      # prod does. Added after a generated migration shipped with broken
-      # statement ordering that only a manual chain run caught (review-code
-      # advisory, 2026-07-11).
+      # prod does. A generated migration can have broken statement ordering that
+      # nothing else here catches.
       - name: Migration chain applies cleanly to a fresh database
         working-directory: apps/cms
         env:
@@ -197,33 +233,49 @@ jobs:
           PGPASSWORD=wellness psql -h localhost -p 5433 -U wellness -d wellness             -c 'DROP DATABASE IF EXISTS wellness_migrate'             -c 'CREATE DATABASE wellness_migrate'
           pnpm payload migrate
 
-  # THE PLAYWRIGHT E2E SUITE DOES NOT RUN HERE, and its absence is deliberate
-  # rather than an oversight (2026-08-03).
-  #
-  # It is still in the repo and still maintained - `pnpm test:e2e` in apps/cms,
-  # 9 spec files and 35 tests. What changed is where it runs. Browser tests are
-  # a LOCAL gate in this stack: riverbed keeps ~60 gate-*.mjs browser gates and runs them ad hoc
-  # against a real dev server, and become-unlimited and whole-christianity run
-  # no browser suite in CI either. Wellness was the last repo still paying for
-  # one on every PR.
-  #
-  # The cost was the whole argument. The suite was already the largest recurring
-  # line item on the Actions bill (~336 min/month before it was made PR-only),
-  # and it was still 11 of the 17 billable minutes on a typical PR - roughly
-  # two thirds of the spend for the third of the value, since unit and
-  # integration catch the regressions that actually recur here.
-  #
-  # WHAT THIS COSTS, stated plainly rather than waved past: a browser-level
-  # regression can now reach main without a machine catching it. That is the
-  # accepted trade, and it is only acceptable because merge to main deploys
-  # straight to prod for two users who are the developers. Run the suite locally
-  # before opening a PR that touches the site. The specs are ORDER-INDEPENDENT
-  # as of WELL-5, so any one file, or any one -g test, is a valid check.
+  # The test job has the whole checkout and the image does not, so a cms file
+  # that imports from apps/site passes there and, without this job, first fails on
+  # the deploy (wellness#149). PR-only: a push builds the image in build-cms. It
+  # runs a PR's code, so it holds no login or secret, and its output is
+  # discarded.
+  cms-image:
+    name: Build cms image
+    needs: [changes]
+    # Not `== 'true'`: when the changes job fails there is no answer, and a
+    # skipped job counts as a passed check, so only a clear "no" skips it.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request' &&
+      needs.changes.outputs.cms-image != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Build cms image
+        run: docker build --file apps/cms/Dockerfile --output type=cacheonly .
+
+  # THE PLAYWRIGHT E2E SUITE DOES NOT RUN HERE, on purpose: it was 11 of the 17
+  # billed minutes of a typical PR. It is a local gate, `pnpm test:e2e` in
+  # apps/cms, run before a PR that touches the site. So a green run here proves
+  # nothing about the browser, and merging deploys to prod: that is the accepted
+  # risk.
 
   # Replace from here down in a fork. The jobs above test the code and work
   # anywhere. The jobs below deploy this project's own install: they migrate
   # its database over Tailscale, push images to its Docker Hub, redeploy
   # through Dokploy webhooks and check its live domain.
+  #
+  # WHO CAN REACH A DEPLOY SECRET. The repo is public, so its logs and artifacts
+  # are too, and anyone can open a pull request. These jobs run on `main` alone,
+  # from a push or by hand, and both take write access. They take their secrets
+  # from the `production` environment, whose branch rule admits only `main`, so
+  # a branch that edits this file to print them gets none. A fork's pull request
+  # gets no secret from GitHub at all, as long as no workflow here uses
+  # pull_request_target or workflow_run. Each secret goes to the steps that use
+  # it, never to a whole job, so an install script sees none.
+  # scripts/lib/workflow-guard.test.mjs checks all of this that the file shows.
   #
   # They run only in a repo whose repository variable DEPLOY_ENABLED is
   # `true`. Without it a push to main runs the tests and skips all three, so a
@@ -236,8 +288,8 @@ jobs:
   # deploying with every run still green; prod's build sha is the check.
   #
   # Apply pending Payload migrations to PROD before the new images deploy,
-  # over an ephemeral Tailscale node, with a pre-migrate pg_dump artifact as
-  # the rollback point. Build jobs gate on this so a failed migration blocks
+  # over an ephemeral Tailscale node, with an encrypted pre-migrate dump in the
+  # backup bucket as the rollback point. Build jobs gate on this so a failed migration blocks
   # the rollout. `payload migrate` is a no-op when nothing is pending.
   migrate:
     name: Migrate prod database
@@ -249,26 +301,24 @@ jobs:
     # deploy if the suite actually FAILED (on a PR run, where it does execute).
     # DEPLOY_ENABLED is the switch in the note above.
     if: >-
-      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' &&
+      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
-    # This job hung for 360 min on 2026-07-09 (billed to GitHub's 6h default
-    # cap) and again for 17 min on 7/10. NODE_ENV=production below, plus the
-    # host check in lib/push-guard.ts, are the actual fix for the known hang;
-    # this cap is the backstop for the next unknown one.
-    #
-    # SIZED TO THE EVIDENCE, not to a comfortable round number. Measured over
-    # 2026-07-05..08-04, 18 successful runs: median 1.1 min, p95 1.4, max 1.5.
-    # The rule is cap ≈ 3x observed p95, because a cap is a BILL LIMITER: one
-    # set 10x the median lets the next hang bill 10x before it trips. Re-measure
-    # and re-set whenever the job's shape changes; a growing pg_dump is the
-    # likely reason this creeps up.
+    # The cap limits the bill of a hang (GitHub's default is 6 hours).
+    # NODE_ENV=production below and the host check in lib/push-guard.ts fix the
+    # known one. About 3x the p95 of 18 successful runs, 2026-07-05 to 08-04
+    # (median 1.1 min, p95 1.4, max 1.5). Measure again when the job changes
+    # shape; a growing pg_dump is the likely reason it creeps up.
     timeout-minutes: 5
-    env:
-      DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
-      PAYLOAD_SECRET: ${{ secrets.PROD_PAYLOAD_SECRET }}
+    environment: production
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Hide the parts of the secrets
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+        run: node scripts/deploy/mask.mjs DATABASE_URL BACKUP_S3_ENDPOINT
 
       - name: Connect to tailnet (ephemeral node)
         uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3
@@ -294,44 +344,46 @@ jobs:
         working-directory: apps/cms
         run: pnpm install --frozen-lockfile
 
-      - name: Backup prod database (pre-migrate rollback point)
+      - name: Install the dump and encryption tools
         run: |
           # Prod Postgres is v18; ubuntu-latest ships a v16 client whose
-          # pg_dump refuses a newer server (become-u lesson). Install the
-          # matching client from the PGDG apt repo and call it by path.
+          # pg_dump refuses a newer server. Install the matching client from
+          # the PGDG apt repo and call it by path.
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
             | sudo gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
           echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y postgresql-client-18
-          PGDUMP=/usr/lib/postgresql/18/bin/pg_dump
-          "$PGDUMP" --version
-          stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-          "$PGDUMP" "$DATABASE_URL" > "wellness-prod-${stamp}.sql"
-          echo "Wrote wellness-prod-${stamp}.sql ($(wc -c < "wellness-prod-${stamp}.sql") bytes)"
+          sudo apt-get install -y postgresql-client-18 age
 
-      - name: Upload backup artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: prod-db-backup-${{ github.sha }}
-          path: wellness-prod-*.sql
-          # Rollback point for THIS deploy only; a full plaintext prod dump
-          # (health data + credential records) should not sit in artifacts
-          # for a month (review-code advisory, 2026-07-10).
-          retention-days: 7
-
-      - name: Apply pending migrations
-        working-directory: apps/cms
-        # NODE_ENV=production disables the adapter's dev push (config:
-        # push = NODE_ENV !== 'production'); without it, drift would drop
-        # `payload migrate` into an interactive prompt that hangs CI.
-        # Migrate-before-deploy is only safe while every migration is
-        # expand/contract: if a later build/webhook step fails, prod runs
-        # OLD code against the NEW schema until a re-run.
+      # The dump holds health data and credential records. It is encrypted
+      # before it touches the disk, and it never becomes an artifact, which
+      # anyone could download. This step fails unless the bucket confirms it,
+      # and the next one runs only when it passed.
+      - name: Back up the prod database, encrypted
         env:
-          NODE_ENV: production
-        run: pnpm payload migrate
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          PG_DUMP: /usr/lib/postgresql/18/bin/pg_dump
+          BACKUP_AGE_RECIPIENT: ${{ secrets.BACKUP_AGE_RECIPIENT }}
+          BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.BACKUP_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_S3_SECRET_ACCESS_KEY }}
+        run: node scripts/deploy/backup.mjs
+
+      # Migrate-before-deploy is only safe while every migration is
+      # expand/contract: if a later build/webhook step fails, prod runs
+      # OLD code against the NEW schema until a re-run.
+      - name: Apply pending migrations
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+          PAYLOAD_SECRET: ${{ secrets.PROD_PAYLOAD_SECRET }}
+          BACKUP_AGE_RECIPIENT: ${{ secrets.BACKUP_AGE_RECIPIENT }}
+          BACKUP_S3_ENDPOINT: ${{ secrets.BACKUP_S3_ENDPOINT }}
+          BACKUP_S3_BUCKET: ${{ secrets.BACKUP_S3_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.BACKUP_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_S3_SECRET_ACCESS_KEY }}
+        run: node scripts/deploy/migrate.mjs
 
   build-cms:
     name: Build & deploy cms
@@ -341,13 +393,20 @@ jobs:
     # failed migrate) through to a deploy. DEPLOY_ENABLED is repeated here
     # because a skipped migrate does not stop this job.
     if: >-
-      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' &&
+      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' && needs.changes.outputs.cms == 'true') ||
       (github.event_name == 'workflow_dispatch' && (inputs.service == 'cms' || inputs.service == 'both'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: production
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Hide the parts of the secrets
+        env:
+          DOKPLOY_WEBHOOK: ${{ secrets.DOKPLOY_WEBHOOK_CMS }}
+          SITE_URL: ${{ secrets.SITE_URL }}
+        run: node scripts/deploy/mask.mjs DOKPLOY_WEBHOOK SITE_URL
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
@@ -358,6 +417,10 @@ jobs:
 
       - name: Build and push cms image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        env:
+          # By default it uploads a record of the build as an artifact.
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+          DOCKER_BUILD_SUMMARY: 'false'
         with:
           context: .
           file: apps/cms/Dockerfile
@@ -373,9 +436,9 @@ jobs:
           cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/wellness-cms:buildcache,mode=max
 
       - name: Trigger Dokploy redeploy (cms)
-        run: |
-          curl --fail --silent --show-error -X POST \
-            "${{ secrets.DOKPLOY_WEBHOOK_CMS }}"
+        env:
+          DOKPLOY_WEBHOOK: ${{ secrets.DOKPLOY_WEBHOOK_CMS }}
+        run: curl --fail --silent --show-error --output /dev/null -X POST "$DOKPLOY_WEBHOOK"
 
       - name: Wait for rollout
         run: sleep 60
@@ -386,36 +449,28 @@ jobs:
       - name: Verify deployed build sha (cms)
         env:
           EXPECTED_SHA: ${{ github.sha }}
-          SITE_URL: https://wellness.example.com
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            actual=$(curl -sI "${SITE_URL}/api/access?cb=${GITHUB_RUN_ID}-${attempt}" \
-              | awk 'tolower($0) ~ /^x-wellness-build:/ {print $2}' \
-              | tr -d '\r\n ')
-            echo "attempt ${attempt}: x-wellness-build=${actual:-<missing>} expected=${EXPECTED_SHA}"
-            if [ "${actual}" = "${EXPECTED_SHA}" ]; then
-              echo "deployed cms sha matches"
-              exit 0
-            fi
-            sleep 20
-          done
-          echo "::error::Deployed cms build sha did not match ${EXPECTED_SHA} after 5 attempts."
-          echo "::error::Live /api serves a different (or no) build. Check Dokploy wellness-cms + Traefik routing."
-          exit 1
+          SITE_URL: ${{ secrets.SITE_URL }}
+        run: bash scripts/verify-deploy.sh cms /api/access
 
   build-site:
     name: Build & deploy site
     needs: [changes, test, migrate]
     # See the note on `migrate`.
     if: >-
-      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' &&
+      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' && needs.changes.outputs.site == 'true') ||
       (github.event_name == 'workflow_dispatch' && (inputs.service == 'site' || inputs.service == 'both'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: production
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Hide the parts of the secrets
+        env:
+          DOKPLOY_WEBHOOK: ${{ secrets.DOKPLOY_WEBHOOK_SITE }}
+          SITE_URL: ${{ secrets.SITE_URL }}
+        run: node scripts/deploy/mask.mjs DOKPLOY_WEBHOOK SITE_URL
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -450,6 +505,10 @@ jobs:
 
       - name: Build and push site image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        env:
+          # By default it uploads a record of the build as an artifact.
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+          DOCKER_BUILD_SUMMARY: 'false'
         with:
           context: .
           file: apps/site/Dockerfile
@@ -459,11 +518,11 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/wellness-site:sha-${{ github.sha }}
 
       - name: Trigger Dokploy redeploy (site)
-        run: |
-          curl --fail --silent --show-error -X POST \
-            "${{ secrets.DOKPLOY_WEBHOOK_SITE }}"
+        env:
+          DOKPLOY_WEBHOOK: ${{ secrets.DOKPLOY_WEBHOOK_SITE }}
+        run: curl --fail --silent --show-error --output /dev/null -X POST "$DOKPLOY_WEBHOOK"
 
-      # wellness.example.com is CF PROXIED (owner decision 2026-07-09, TLS
+      # The live domain is CF PROXIED (owner decision 2026-07-09, TLS
       # Full-strict): the sha assert below only reaches origin because of its
       # cache-busting ?cb= param (.ico is on CF's default cache list). Never
       # enable ignore-query-string/APO caching on this zone. The sleep gives
@@ -477,20 +536,5 @@ jobs:
       - name: Verify deployed build sha (site)
         env:
           EXPECTED_SHA: ${{ github.sha }}
-          SITE_URL: https://wellness.example.com
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3 4 5; do
-            actual=$(curl -sI "${SITE_URL}/favicon.ico?cb=${GITHUB_RUN_ID}-${attempt}" \
-              | awk 'tolower($0) ~ /^x-wellness-build:/ {print $2}' \
-              | tr -d '\r\n ')
-            echo "attempt ${attempt}: x-wellness-build=${actual:-<missing>} expected=${EXPECTED_SHA}"
-            if [ "${actual}" = "${EXPECTED_SHA}" ]; then
-              echo "deployed site sha matches"
-              exit 0
-            fi
-            sleep 20
-          done
-          echo "::error::Deployed site build sha did not match ${EXPECTED_SHA} after 5 attempts."
-          echo "::error::Live origin serves a different (or no) build. Check Dokploy wellness-site + Traefik routing."
-          exit 1
+          SITE_URL: ${{ secrets.SITE_URL }}
+        run: bash scripts/verify-deploy.sh site /favicon.ico

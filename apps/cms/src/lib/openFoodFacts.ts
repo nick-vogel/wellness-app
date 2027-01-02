@@ -10,23 +10,13 @@
 
 export const OFF_ENDPOINT = 'https://world.openfoodfacts.org/api/v2/product'
 
-// THE CALLER IS THE CMS, NOT THE BROWSER (docs/adr/0001-allergen-data-source.md).
-//
-// The old rule here was D3: the phone calls Open Food Facts directly, so no
-// barcode ever touches our cms. ADR 0001 withdraws it, because the `scans`
-// collection stores the barcode in the cms anyway. `POST /api/scan` is now the
-// only caller of fetchProduct.
-//
-// That is what makes this header possible at all. `User-Agent` is a FORBIDDEN
-// header name in the Fetch spec, so a browser silently drops it; a server sends
-// it. Open Food Facts asks callers to identify themselves, and this is the
-// identification. No contact address goes in it.
+// The cms calls Open Food Facts, not the browser: a server can send `User-Agent`
+// and a browser cannot. docs/adr/0001-allergen-data-source.md holds that decision
+// and the allergen rules below. No contact address goes in the header.
 export const OFF_USER_AGENT = 'Wellness/1.0 (self-hosted household meal planner)'
 
-// `ingredients` is the STRUCTURED array, and `ingredients_text` is deliberately
-// gone. Once absence of an allergen tag stops meaning `absent` (ADR 0001),
-// nothing reads the free text: the heuristic below matches ingredient IDS, which
-// is what stopped it reading `en:maltodextrin` as gluten.
+// `ingredients` is the STRUCTURED array. The free text is not asked for: the
+// heuristic below matches ingredient IDS.
 const FIELDS = 'product_name,serving_size,nutriments,allergens_tags,traces_tags,ingredients'
 
 export type OffProduct = {
@@ -75,23 +65,12 @@ export type OffResponse = {
  * exactly, a wrong serving weight that silently skews every gram entry for that
  * food forever while nothing on screen looks wrong.
  */
-// Two things here are load-bearing and neither is obvious:
-//
-// 1. COMMA DECIMALS. Open Food Facts is European-heavy and real products carry
-//    "15,2 g". Without the comma branch, `\d+` matched only the FRACTIONAL part
-//    and "15,2 g" parsed as 2 GRAMS - and because that counts as a successful
-//    parse, the "these are per 100 g" warning would be suppressed too. A 15.2 g
-//    biscuit would save as "1 serving = 2 g", and nothing on screen would look
-//    wrong. Exactly the failure this file exists to prevent.
-// 2. THE LEFT BOUNDARY. `(?<![\d.,])` stops the regex matching the tail of a
-//    number it has already half-consumed, which is what let "15,2" become "2".
-// 3. THE FRACTIONAL GROUP IS CAPPED AT TWO DIGITS. Once a comma is a legal
-//    decimal separator, "1,000 g" is ambiguous - and read as a decimal it means
-//    ONE gram, a thousandfold error that would again count as a successful parse
-//    and suppress the warning. A real serving weight is never quoted to three
-//    decimal places, so a three-digit group is a thousands separator and the
-//    whole string is refused. Refusing costs the member one typed number.
-//    Guessing costs them every gram entry for that food, forever.
+// 1. A comma is a decimal point: real products carry "15,2 g".
+// 2. The left boundary `(?<![\d.,])` stops a match on the tail of a number, which
+//    is how "15,2 g" once parsed as 2 g.
+// 3. The fraction is capped at two digits, so "1,000 g" is refused rather than
+//    read as 1 g. A refusal costs the member one typed number, a wrong weight
+//    costs them every gram entry for that food.
 const SERVING_GRAMS = /(?<![\d.,])(\d+(?:[.,]\d{1,2})?)(?![\d.,])\s*(?:g|gr|grams?)\b/i
 
 export const parseServingSize = (servingSize?: string | null): number | null => {
@@ -123,9 +102,8 @@ export type AllergenStatus =
   /**
    * The TAG FIELDS are filled in and do not list it.
    *
-   * ADR 0001 narrowed this: only `allergens_tags` and `traces_tags` may produce
-   * it. The old rule accepted any ingredients text as evidence, which reported
-   * gluten absent for Frosted Flakes and dairy absent for shredded mozzarella.
+   * Only `allergens_tags` and `traces_tags` may produce it, never the
+   * ingredient list.
    */
   | 'absent'
   /** Nobody has filled the tag fields in. Nothing can be said. */
@@ -168,19 +146,10 @@ export type AllergenReading = {
   matched: string[]
 }
 
-// THE HEURISTIC, and it is called a heuristic on purpose
-// (docs/adr/0001-allergen-data-source.md).
-//
-// Two more principled routes were tried in the #30 spike and both failed. Open
-// Food Facts' own `allergens` property on its ingredient taxonomy is sparse (74
-// of 6,455 entries, and `en:milk` is not one of them), and walking the taxonomy
-// parent hierarchy never reaches barley from `en:malt-flavouring`. What caught
-// both of the ADR's wrong verdicts was a substring match on the ingredient ID.
-//
-// That is crude, and the asymmetry is what makes it acceptable: this may only
-// ever raise a verdict TO `contains`, never lower one, and it never produces
-// `traces`. A false `contains` costs the member one look at the packet. A false
-// `absent` costs them a reaction.
+// A substring match on the ingredient ID. It is crude, so it may only ever raise
+// a verdict TO `contains`, never lower one, and it never produces `traces`. A
+// false `contains` costs the member one look at the packet. A false `absent`
+// costs them a reaction.
 const INGREDIENT_TERMS: Record<Allergen, string[]> = {
   // `malt` is what catches Frosted Flakes, whose only gluten evidence is
   // `en:malt-flavouring` (fixture 0041192100437, allergens_tags is `[]`).
@@ -195,24 +164,22 @@ const INGREDIENT_TERMS: Record<Allergen, string[]> = {
   dairy: ['milk', 'cheese', 'butter', 'cream', 'yogurt', 'yoghurt', 'whey', 'casein', 'lactose', 'ghee'],
 }
 
-// THE DENY LIST IS LOAD-BEARING, not a tidy-up.
-//
-// An earlier pass of the spike matched a regex over the free text and reported
-// five wrong verdicts; three of the five were maltodextrin. Each term here names
-// the ingredient it exists for.
-//
 // A deny term is STRIPPED from the id before the match terms are tried, rather
 // than skipping the whole ingredient. Skipping would lose a real allergen that
 // shares an id with a denied one: `en:peanut-butter-and-milk` must still read as
 // dairy, and stripping `peanut-butter` leaves the `milk` standing.
+//
+// A deny term matches WHOLE WORDS ONLY (`denyPattern` below), so each nut whose
+// butter is denied is spelled out. A term left off this list costs a look at the
+// packet. A term that matches too much hides an allergen.
 const INGREDIENT_DENY: Record<Allergen, string[]> = {
   gluten: [
     // Maltodextrin is gluten free and matches `malt`. The ADR's worked example.
     'maltodextrin',
+    'maltodextrine',
     // Buckwheat matches `wheat` and is not a wheat at all.
     'buckwheat',
-    // Malic acid and malitol are not malt.
-    'malic',
+    // Maltitol is a sugar alcohol, not malt.
     'maltitol',
   ],
   dairy: [
@@ -231,6 +198,11 @@ const INGREDIENT_DENY: Record<Allergen, string[]> = {
     'almond-butter',
     'cashew-butter',
     'nut-butter',
+    'hazelnut-butter',
+    'walnut-butter',
+    'chestnut-butter',
+    'groundnut-butter',
+    'coconut-butter',
     'apple-butter',
     'cocoa-butter',
     'shea-butter',
@@ -240,6 +212,24 @@ const INGREDIENT_DENY: Record<Allergen, string[]> = {
     // Cream of tartar is a salt.
     'cream-of-tartar',
   ],
+}
+
+/**
+ * The deny terms as one pattern, matching whole words of a normalized id.
+ *
+ * As a bare substring, `oat-milk` matched inside `goat-milk` and hid the milk,
+ * which read as dairy `absent` once any other allergen was tagged.
+ *
+ * The last lookahead keeps `almond-milk-chocolate`. It is either chocolate made
+ * with almond milk or milk chocolate with almonds, the id cannot say which, and a
+ * false `contains` is the cheap mistake of the two.
+ */
+const denyPattern = (terms: string[]): RegExp =>
+  new RegExp(`(?<![a-z0-9])(?:${terms.join('|')})s?(?![a-z0-9])(?!(?<=milk)-chocolate)`, 'g')
+
+const DENY_PATTERN: Record<Allergen, RegExp> = {
+  gluten: denyPattern(INGREDIENT_DENY.gluten),
+  dairy: denyPattern(INGREDIENT_DENY.dairy),
 }
 
 /** Every id in the ingredient tree, flattened. Compound ingredients nest. */
@@ -267,9 +257,8 @@ export const matchedIngredients = (
   allergen: Allergen,
 ): string[] => {
   const terms = INGREDIENT_TERMS[allergen]
-  const deny = INGREDIENT_DENY[allergen]
   return ingredientIds(product?.ingredients).filter((id) => {
-    const stripped = deny.reduce((acc, term) => acc.split(term).join(''), normalizeId(id))
+    const stripped = normalizeId(id).replace(DENY_PATTERN[allergen], '')
     return terms.some((term) => stripped.includes(term))
   })
 }
@@ -327,9 +316,8 @@ export const allergenReading = (
   const matched = matchedIngredients(product, allergen)
   if (matched.length > 0) return { status: 'contains', source: 'ingredients', matched }
 
-  // Nothing matched. That only means "likely free" if somebody has FILLED THE TAG
-  // FIELDS IN. An ingredient list is no longer evidence of absence (ADR 0001):
-  // both of the wrong verdicts the spike found came from exactly that rule.
+  // Nothing matched. Only a filled-in tag field may say `absent`. An ingredient
+  // list is not evidence of absence.
   const tagged =
     (product.allergens_tags?.length ?? 0) > 0 || (product.traces_tags?.length ?? 0) > 0
 
@@ -447,14 +435,23 @@ export type FetchMissReason = 'miss' | 'rate-limited' | 'error'
 export type FetchResult =
   /** The raw product rides along, because the `scans` row stores it verbatim. */
   | { hit: true; prefill: ScanPrefill; product: OffProduct }
-  | { hit: false; reason: FetchMissReason }
+  /** `status` is the HTTP status of an `error` answer, for the log. */
+  | { hit: false; reason: FetchMissReason; status?: number }
+
+/** Long enough for a slow answer, short enough that nobody is still at the shelf. */
+const LOOKUP_TIMEOUT_MS = 10_000
 
 /**
  * Look a barcode up. Thin on purpose: the mapping above is the tested part.
  *
- * THE TRAP: a miss returns HTTP **200** with `{"status":0}`, never a 404. So
- * `res.ok` is NOT the hit test - it would sail straight through and prefill a
- * form from an undefined product. The hit test is `status === 1`.
+ * THE TRAP: a miss has two shapes, and `res.ok` tells neither from its opposite.
+ * An unknown product is a 404 with `{"status":0}`, and an invalid code is a 200
+ * with `{"status":0}` (`display_product_api` in Open Food Facts' own
+ * `lib/ProductOpener/Display.pm`). So the BODY decides: `status === 1` is a hit,
+ * and a 404 without `status: 0` is some other failure, never a miss.
+ *
+ * Throws when the call itself fails or times out. The endpoint reads that as
+ * `error`.
  *
  * Called from the cms only (ADR 0001), which is why the User-Agent is here and
  * actually gets sent.
@@ -465,13 +462,22 @@ export const fetchProduct = async (
 ): Promise<FetchResult> => {
   const res = await fetchImpl(
     `${OFF_ENDPOINT}/${encodeURIComponent(barcode)}.json?fields=${FIELDS}`,
-    { headers: { 'User-Agent': OFF_USER_AGENT } },
+    {
+      headers: { 'User-Agent': OFF_USER_AGENT },
+      signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
+    },
   )
   // Open Food Facts allows 15 product queries a minute per IP, and every phone on
-  // the house network shares one IP. 429 is the one non-ok status that means
-  // something other than "broken".
+  // the house network shares one IP. A 429 means "ask again in a minute", not
+  // "broken".
   if (res.status === 429) return { hit: false, reason: 'rate-limited' }
-  if (!res.ok) return { hit: false, reason: 'error' }
+  if (res.status === 404) {
+    const body = (await res.json().catch(() => null)) as OffResponse | null
+    return body?.status === 0
+      ? { hit: false, reason: 'miss' }
+      : { hit: false, reason: 'error', status: 404 }
+  }
+  if (!res.ok) return { hit: false, reason: 'error', status: res.status }
 
   const json = (await res.json()) as OffResponse
   if (json.status !== 1 || !json.product) return { hit: false, reason: 'miss' }

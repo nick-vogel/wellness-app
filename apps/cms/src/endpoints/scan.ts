@@ -9,6 +9,7 @@ import {
   type OffProduct,
   type ScanPrefill,
 } from '../lib/openFoodFacts'
+import { json, readBody } from './shared'
 
 // THE LOOKUP PROXY (docs/adr/0001-allergen-data-source.md, epic #25).
 //
@@ -17,38 +18,21 @@ import {
 // barcode. ONE REQUEST, not two, so a scan cannot produce a reading with no
 // history entry behind it.
 //
-// It lives in the cms rather than in `apps/site` for two reasons. `fetchProduct`
-// and its unit tests are already here and `apps/site` has no test runner; and a
-// browser cannot send a `User-Agent` at all, which Open Food Facts asks callers
-// to set.
-//
-// BOTH scan flows call it. The daily view's "Add an item" scan stopped calling
-// Open Food Facts from the browser, so there is exactly one lookup path and a
-// lookup from the daily view also writes a history row.
-
-const json = (data: unknown, status = 200) => Response.json(data, { status })
-
-const readBody = async (req: PayloadRequest): Promise<Record<string, unknown>> => {
-  try {
-    return ((await req.json?.()) ?? {}) as Record<string, unknown>
-  } catch {
-    return {}
-  }
-}
+// It runs here because it writes the scan row, and because only a server can send
+// the `User-Agent` Open Food Facts asks callers to set. BOTH scan flows call it,
+// so a lookup from the daily view also writes a history row.
 
 /**
  * The e2e fixture seam, and the same kind of seam as `__wellnessDecode__` in
  * `apps/site/src/lib/barcode.ts`.
  *
- * Playwright CANNOT intercept a request the cms server makes, so moving the
- * lookup in here broke the six `page.route('**\/world.openfoodfacts.org/**')`
- * interceptions the scan spec relied on. Letting the suite hit the live API
- * instead is not an option: Open Food Facts allows 15 product queries a minute
- * per IP, and one run of the suite could rate limit itself.
+ * Playwright CANNOT intercept a request the cms server makes, so the answers
+ * come from a folder of fixtures. The live API is not an option: Open Food Facts
+ * allows 15 product queries a minute per IP, and one run of the suite could rate
+ * limit itself.
  *
- * OPT-IN, by Alex's call. The e2e config sets it and nothing else does, so a
- * lane dev server still performs a real lookup and a real packet can be scanned
- * against it.
+ * OPT-IN, by Alex's call. Only the tests set it, so a lane dev server still
+ * performs a real lookup and a real packet can be scanned against it.
  */
 export const SCAN_FIXTURE_DIR_ENV = 'WELLNESS_SCAN_FIXTURE_DIR'
 
@@ -64,9 +48,11 @@ const fixtureFetch = (dir: string): typeof fetch =>
       const status = (JSON.parse(body) as { httpStatus?: number }).httpStatus ?? 200
       return new Response(body, { status, headers: { 'Content-Type': 'application/json' } })
     } catch {
-      // An absent fixture is a MISS, not a crash. That is the honest mapping:
-      // Open Food Facts answers an unknown barcode with 200 and status 0.
-      return new Response(JSON.stringify({ status: 0 }), { status: 200 })
+      // An absent fixture is a MISS, not a crash, and it is served the way Open
+      // Food Facts serves an unknown barcode.
+      return new Response(JSON.stringify({ status: 0, status_verbose: 'product not found' }), {
+        status: 404,
+      })
     }
   }) as unknown as typeof fetch
 
@@ -123,7 +109,11 @@ export const scanEndpoints: Endpoint[] = [
       let result: FetchResult
       try {
         result = await lookUp(barcode)
-      } catch {
+        if (!result.hit && result.reason === 'error') {
+          req.payload.logger.error({ status: result.status, msg: 'Food lookup answered an error' })
+        }
+      } catch (err) {
+        req.payload.logger.error({ err, msg: 'Food lookup failed' })
         result = { hit: false, reason: 'error' }
       }
 

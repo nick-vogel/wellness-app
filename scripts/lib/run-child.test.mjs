@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,14 +13,18 @@ import { describe, it } from 'node:test'
 
 const RUN_CHILD = join(import.meta.dirname, 'run-child.mjs')
 
-/** A launcher script that runs `command args` through runChild. */
+/**
+ * A launcher script that runs `command args` through runChild, then prints a
+ * line: by then the child runs and the signal listeners are attached.
+ */
 function launcher(command, args) {
   const dir = mkdtempSync(join(tmpdir(), 'run-child-'))
   const file = join(dir, 'launch.mjs')
   writeFileSync(
     file,
     `import { runChild } from ${JSON.stringify(RUN_CHILD)}\n` +
-      `runChild({ command: ${JSON.stringify(command)}, args: ${JSON.stringify(args)}, cwd: ${JSON.stringify(dir)}, env: process.env, name: 'test' })\n`,
+      `runChild({ command: ${JSON.stringify(command)}, args: ${JSON.stringify(args)}, cwd: ${JSON.stringify(dir)}, env: process.env, name: 'test' })\n` +
+      `console.log('started')\n`,
   )
   return file
 }
@@ -34,8 +39,8 @@ describe('runChild', () => {
   // when it re-raised the signal on itself, so the re-raise was caught and the
   // process exited 0.
   it('dies of the same signal when the child is interrupted', async () => {
-    const child = spawn(process.execPath, [launcher('/bin/sleep', ['30'])], { stdio: 'ignore' })
-    await new Promise((resolve) => setTimeout(resolve, 300))
+    const child = spawn(process.execPath, [launcher('/bin/sleep', ['30'])], { stdio: ['ignore', 'pipe', 'inherit'] })
+    await once(child.stdout, 'data')
     child.kill('SIGINT')
     const [code, signal] = await new Promise((resolve) => child.on('exit', (...result) => resolve(result)))
     assert.deepEqual({ code, signal }, { code: null, signal: 'SIGINT' })

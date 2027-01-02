@@ -7,6 +7,8 @@
     "dev": "pnpm --parallel --filter @wellness/cms --filter @wellness/site dev",
     "build": "pnpm --filter @wellness/cms build && pnpm --filter @wellness/site build",
     "generate:types": "pnpm --filter @wellness/cms generate:types",
+    "check:private": "node scripts/check-private.mjs",
+    "guard:install": "node scripts/install-push-guard.mjs",
     "env:check": "node scripts/check-local-env.mjs",
     "test:scripts": "node --test \"scripts/**/*.test.mjs\""
   }

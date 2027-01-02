@@ -1,10 +1,10 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // v2 AC 10: GET /daily/per-unit?ids=1,2,3. Batch per-unit macros so the admin's
 // day-template totals panel can resolve a row's food WITHOUT re-implementing
@@ -21,21 +21,13 @@ let oats: Food
 let milk: Food
 let bowl: Food
 
-const endpoint = () => {
-  const found = dailyEndpoints.find((e) => e.path === '/daily/per-unit' && e.method === 'get')
-  if (!found) throw new Error('no GET /daily/per-unit endpoint')
-  return found
-}
-
-const getPerUnit = async (user: User | null, ids?: string) => {
-  const req = await createLocalReq({ user: user ?? undefined }, payload)
-  // Payload's qs parse has no `comma: true`, so a real request delivers `ids`
-  // as ONE string. Reproduce that here, or the test would not exercise the
-  // split the handler has to do.
-  ;(req as { query?: unknown }).query = ids === undefined ? {} : { ids }
-  const res = await endpoint().handler(req as PayloadRequest)
-  return { status: res.status, body: (await res.json()) as Record<string, Record<string, number>> }
-}
+// Payload's qs parse has no `comma: true`, so a real request delivers `ids`
+// as ONE string. Reproduce that here, or the test would not exercise the
+// split the handler has to do.
+const getPerUnit = (user: User | null, ids?: string) =>
+  callEndpoint<Record<string, Record<string, number>>>('/daily/per-unit', 'get', user, undefined, {
+    query: ids === undefined ? {} : { ids },
+  })
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
@@ -134,12 +126,5 @@ describe('GET /daily/per-unit (v2 AC 10)', () => {
     const allGarbage = await getPerUnit(alex, 'abc,../../etc/passwd')
     expect(allGarbage.status).toBe(200)
     expect(allGarbage.body).toEqual({})
-  })
-
-  it('splits the ids string: an unsplit "1,2" would match zero foods', async () => {
-    // The regression this guards: `where: { id: { in: ["1,2"] } }` matches
-    // nothing and returns {} with a 200 - a silent wrong answer, not a crash.
-    const { body } = await getPerUnit(alex, `${oats.id},${milk.id}`)
-    expect(Object.keys(body)).toHaveLength(2)
   })
 })

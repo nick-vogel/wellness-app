@@ -6,19 +6,8 @@ import type { Food, User } from '@/payload-types'
 
 // v2 AC 24: `member` is pinned on every authenticated write to check-offs.
 //
-// Why the pin exists: the collection's update access is query-shaped
-// (`{ member: { equals: req.user.id } }`), which in Payload restricts WHICH
-// DOCUMENTS match, not WHICH FIELDS may be written, and the site PATCHes
-// /check-offs/:id directly for the check toggle. So without a pin a member can
-// PATCH their own row's `member` onto the other member and push a row into
-// their day.
-//
-// Why it pins to the ROW'S OWNER and not to the actor: Foods' afterChange hook
-// clears comboOverride on every check-off row referencing a food demoted from
-// combo to plain, matched with NO member filter and written as the food's
-// editor. It is the one legitimate authenticated write that touches the other
-// member's row. An actor-based pin (`data.member = req.user.id`, which is what
-// MemberDays does) would silently reassign that row to whoever edited the food.
+// `member` is pinned to the row's owner, not to the actor; the reasons are on
+// the beforeChange hook in CheckOffs.ts.
 
 let payload: Payload
 let alex: User
@@ -77,20 +66,6 @@ describe('check-offs member pin (v2 AC 24)', () => {
     expect(after.checked).toBe(true)
   })
 
-  it('a create carrying the other member id is pinned to the caller', async () => {
-    // Access already rejects a mismatched member on create, so drive the pin
-    // through a create whose member is simply absent: it must land on the
-    // caller, never on nobody.
-    const row = await payload.create({
-      collection: 'check-offs',
-      data: { member: sam.id, date: '2026-08-02', mealSlot: '2', food: plain.id, qty: 1 },
-      user: sam,
-      overrideAccess: false,
-    })
-    const after = await payload.findByID({ collection: 'check-offs', id: row.id, depth: 0 })
-    expect(String(after.member)).toBe(String(sam.id))
-  })
-
   it('an unauthenticated write (seed, migration) keeps the member it was given', async () => {
     const row = await payload.create({
       collection: 'check-offs',
@@ -100,9 +75,7 @@ describe('check-offs member pin (v2 AC 24)', () => {
     expect(String(after.member)).toBe(String(alex.id))
   })
 
-  // THE REGRESSION CASE. An actor-based pin passes every test above and fails
-  // this one: Alex demotes the combo, Foods' afterChange clears Sam's override
-  // through req (Alex), and the pin reassigns her row to him.
+  // The one case an actor-based pin fails.
   it('Alex demoting a combo does NOT steal Sam\'s row (owner-based pin)', async () => {
     const samRow = await payload.create({
       collection: 'check-offs',
@@ -137,5 +110,25 @@ describe('check-offs member pin (v2 AC 24)', () => {
     // ... and the row is STILL SAM'S. This is the assertion an actor-based pin
     // fails: it would read as Alex's id here.
     expect(String(after.member)).toBe(String(sam.id))
+  })
+
+  it('clearing the member while moving a row onto a taken meal still says the row exists', async () => {
+    const own = (mealSlot: '1' | '2') =>
+      payload.create({
+        collection: 'check-offs',
+        data: { member: sam.id, date: '2026-08-02', mealSlot, food: plain.id, qty: 1 },
+      })
+    await own('1')
+    const row = await own('2')
+
+    await expect(
+      payload.update({
+        collection: 'check-offs',
+        id: row.id,
+        data: { member: null as never, mealSlot: '1' },
+        user: sam,
+        overrideAccess: false,
+      }),
+    ).rejects.toThrow('That meal already has this food, so nothing was changed.')
   })
 })

@@ -44,10 +44,8 @@ struct IngestResponseTests {
         let summary = try classify(status: 200, body: body(Self.contractExample), sentWeights: 4).get()
 
         #expect(abs(summary.syncedAt.timeIntervalSince1970 - 1_798_124_645.123) < 0.0005)
-        let counts: [Int] = [
-            summary.received, summary.created, summary.updated, summary.unchanged, summary.deleted, summary.rejected,
-        ]
-        #expect(counts == [4, 1, 0, 1, 1, 1])
+        #expect(summary.received == 4)
+        #expect(summary.rejected == 1)
     }
 
     @Test func dailyTotalsContractExampleDecodesToItsCounts() throws {
@@ -55,11 +53,8 @@ struct IngestResponseTests {
             status: 200, body: body(Self.dailyTotalsExample), sentWeights: 0, sentDailyTotals: 3
         ).get()
 
-        let counts: [Int] = [
-            summary.dailyTotalsReceived, summary.dailyTotalsCreated, summary.dailyTotalsUpdated,
-            summary.dailyTotalsUnchanged, summary.dailyTotalsRejected,
-        ]
-        #expect(counts == [3, 1, 1, 0, 1])
+        #expect(summary.dailyTotalsReceived == 3)
+        #expect(summary.dailyTotalsRejected == 1)
     }
 
     @Test func aReceivedCountThatDiffersFromWhatWasSentIsUnexpected() {

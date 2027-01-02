@@ -1,8 +1,43 @@
 import { jwtVerify } from 'jose'
-import { extractJWT, type AuthStrategy } from 'payload'
+import {
+  APIError,
+  extractJWT,
+  type AuthStrategy,
+  type Payload,
+  type PayloadRequest,
+} from 'payload'
 
-import type { User } from '@/payload-types'
-import { removeExpiredSessions, type UserWithSessions } from './sessions'
+import { removeExpiredSessions } from './sessions'
+
+// Null when the token is not a live session: absent, malformed, expired,
+// signed elsewhere, or its session or member is gone. A database failure
+// throws, because it says nothing about the session.
+const memberFor = async ({ headers, payload }: { headers: Headers; payload: Payload }) => {
+  const token = extractJWT({ headers, payload })
+  if (!token) return null
+
+  const secretKey = new TextEncoder().encode(payload.secret)
+  const verified = await jwtVerify(token, secretKey).catch(() => null)
+  const { collection, id, sid } = verified?.payload ?? {}
+  if (collection !== 'users' || !id || !sid) return null
+
+  const user = await payload.findByID({
+    collection: 'users',
+    id: id as string | number,
+    depth: 0,
+    disableErrors: true,
+    showHiddenFields: true,
+  })
+  const active = removeExpiredSessions(user?.sessions ?? [])
+  if (!user || !active.some((s) => s.id === sid)) return null
+
+  return {
+    ...user,
+    collection: 'users' as const,
+    _strategy: 'passkey',
+    _sid: sid as string,
+  }
+}
 
 // Sole auth path: with disableLocalStrategy the built-in local-jwt strategy
 // is off, so this strategy fully owns verification. It reads Payload's
@@ -12,49 +47,17 @@ import { removeExpiredSessions, type UserWithSessions } from './sessions'
 // unexpired sessions. Ceremonies live in the endpoints, not here.
 export const passkeyStrategy: AuthStrategy = {
   name: 'passkey',
-  async authenticate({ headers, payload }) {
-    try {
-      const token = extractJWT({ headers, payload })
-      if (!token) return { user: null }
+  authenticate: async (args) => ({ user: await memberFor(args) }),
+}
 
-      const secretKey = new TextEncoder().encode(payload.secret)
-      const { payload: decoded } = await jwtVerify(token, secretKey)
-      if (decoded.collection !== 'users' || !decoded.id || !decoded.sid) return { user: null }
-
-      const user = (await payload.findByID({
-        collection: 'users',
-        id: decoded.id as string | number,
-        depth: 0,
-        showHiddenFields: true,
-      })) as User | null
-      if (!user) return { user: null }
-
-      const sessions = (user as UserWithSessions).sessions ?? []
-      const active = removeExpiredSessions(sessions)
-      const match = active.find((s) => s.id === decoded.sid)
-      if (!match) return { user: null }
-
-      // Prune expired sessions opportunistically, like the example's
-      // removeExpiredSessions pass at sign-in. payload.update, never
-      // db.updateOne (the raw adapter write clobbers sibling arrays).
-      if (active.length !== sessions.length) {
-        await payload.update({
-          collection: 'users',
-          id: user.id,
-          data: { sessions: active },
-        })
-      }
-
-      return {
-        user: {
-          ...user,
-          collection: 'users' as const,
-          _strategy: 'passkey',
-          _sid: decoded.sid as string,
-        },
-      }
-    } catch {
-      return { user: null }
-    }
-  },
+/**
+ * Throws when the request has no member only because the check failed. Payload
+ * 3.97.0 logs what a strategy throws and carries on as signed out
+ * (auth/executeAuthStrategies.js), so whoever must tell the two apart asks
+ * again.
+ */
+export const assertSessionChecked = async (req: PayloadRequest): Promise<void> => {
+  if (!req.user && (await memberFor(req))) {
+    throw new APIError('The session check failed, then worked.')
+  }
 }

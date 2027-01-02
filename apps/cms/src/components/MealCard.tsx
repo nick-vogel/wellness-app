@@ -1,25 +1,42 @@
 'use client'
 
 import { Button, CheckboxInput, ReactSelect } from '@payloadcms/ui'
-import React, { forwardRef, useImperativeHandle, useRef, useState } from 'react'
+import { forwardRef, useImperativeHandle, useRef, useState } from 'react'
 
 import type { MealDayTemplate } from '@/payload-types'
-import { netCarbs, roundForDisplay, rowMacros, type MacroSet } from '@/lib/macros'
+import { comparisonBasis, netCarbs, roundForDisplay, rowMacros, type MacroSet } from '@/lib/macros'
+import { MEAL_SLOT_OPTIONS } from '@/lib/mealSlots'
 import { templateTotals } from '@/lib/templateTotals'
-import { addRow, collapseRows, moveRow, removeRow, updateRow, type BuilderRow } from '@/lib/builderRows'
+import {
+  addRow,
+  collapseRows,
+  moveRow,
+  removeRow,
+  setRowFood,
+  toBuilderRows,
+  updateRow,
+  type BuilderRow,
+} from '@/lib/builderRows'
+import { writeDoc } from './adminFetch'
 import { ComboDialog, type SeedComponent } from './ComboDialog'
 import { FoodPicker, type FoodOption, type PickedFood } from './FoodPicker'
+import { listNames } from './LoadError'
 import { NewFoodDialog } from './NewFoodDialog'
 import { QtyInput } from './QtyInput'
-import { useMemberTargets, usePerUnitMacros, type Targets } from './useMealMacros'
+import {
+  TARGET_KEYS,
+  TARGET_LABELS,
+  useMemberTargets,
+  usePerUnitMacros,
+} from './useMealMacros'
 
 // One meal-day-template editor (Phase 3). The workspace renders several at once,
 // so every element id/testid is SCOPED with the card's `-c<index>` suffix (a
 // duplicate `id` would otherwise cross-wire label/htmlFor between cards). The
 // card owns ONE template's state (member/dinner/gate header - the member picker
 // is PER CARD - rows, selection, combo dialog, save/PATCH-in-place) and exposes
-// isDirty / getSelectedRows / appendRows via ref so the workspace can guard a
-// member switch and move rows between cards. The shared food catalog and the
+// isDirty / appendRows via ref so the workspace can guard a
+// member switch and copy rows between cards. The shared food catalog and the
 // member/dinner lists come from the workspace as props, so a food created inline
 // in one card is instantly selectable in every card.
 
@@ -40,36 +57,19 @@ export type MealCardInitial = {
   rows?: BuilderRow[]
 }
 
-// A row moved between cards: identity (the array-row key) is dropped; only the
-// data travels.
-export type CopyRow = { mealSlot: string; foodId: string; qty: number }
+// A row copied between cards: identity (the array-row key) is dropped; only the
+// data travels. A food with no amount yet travels without one, and the card it
+// lands in asks for it.
+export type CopyRow = { mealSlot: string; foodId: string; qty?: number }
 
 // The imperative surface the workspace drives: whether the card has unsaved
-// edits (member-switch guard), its selected rows (copy source), and appending
-// rows (copy target).
+// edits (member-switch guard), and appending rows (copy target).
 export type MealCardHandle = {
   isDirty: () => boolean
-  getSelectedRows: () => CopyRow[]
   appendRows: (rows: CopyRow[]) => void
 }
 
-const TARGET_LABELS: Record<keyof Targets, string> = {
-  calories: 'Calories',
-  protein: 'Protein',
-  carbs: 'Net carbs',
-  fat: 'Fat',
-}
-const TARGET_KEYS = Object.keys(TARGET_LABELS) as (keyof Targets)[]
-
-const MEAL_SLOT_OPTIONS = ['1', '2', '3', '4', '5', '6'].map((s) => ({
-  label: `Meal ${s}`,
-  value: s,
-}))
-
 const emptyRow = (): BuilderRow => ({ key: crypto.randomUUID(), mealSlot: '1' })
-
-const toBuilderRows = (rows: CopyRow[]): BuilderRow[] =>
-  rows.map((r) => ({ key: crypto.randomUUID(), mealSlot: r.mealSlot, foodId: r.foodId, qty: r.qty }))
 
 export const MealCard = forwardRef<
   MealCardHandle,
@@ -85,13 +85,15 @@ export const MealCard = forwardRef<
     copyTargets: SelectOption[]
     onCopy: (target: string, rows: CopyRow[]) => void
     onDelete: () => void
+    /** The saved document, whose server-made title names the card from now on. */
+    onSaved: (doc: Pick<MealDayTemplate, 'id' | 'title'>) => void
     // Duplicate this whole card into a new one (all rows + dinner + gate), member
     // left for the user to pick.
     onDuplicate: (rows: CopyRow[], dinnerId: string, withGate: boolean) => void
     defaultCollapsed?: boolean
   }
 >(function MealCard(
-  { index, members, dinners, catalog, initial, label, copyTargets, onCopy, onDelete, onDuplicate, defaultCollapsed },
+  { index, members, dinners, catalog, initial, label, copyTargets, onCopy, onDelete, onSaved, onDuplicate, defaultCollapsed },
   ref,
 ) {
   const { foodOptions, foodsById, plainFoodOptions, onFoodCreated } = catalog
@@ -109,11 +111,15 @@ export const MealCard = forwardRef<
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [newFoodFor, setNewFoodFor] = useState<{ rowKey: string; query: string } | null>(null)
   const [comboOpen, setComboOpen] = useState<{
+    // One id per open, and the dialog's React key. The dialog copies its seed on
+    // mount, so without it a second Build combo click would change the rows to
+    // replace and leave the old components (wellness#131). The row keys are not
+    // enough: they stay the same when a row's food changes.
+    id: string
     seed: SeedComponent[]
     excludedComboCount: number
-    replaceableCount: number
-    collapseKeys: string[]
-    topSlot: string
+    // The rows as they were when the dialog opened.
+    sourceRows: BuilderRow[]
   } | null>(null)
 
   const [loadedId, setLoadedId] = useState<string | null>(initial?.loadedId ?? null)
@@ -125,12 +131,9 @@ export const MealCard = forwardRef<
   const [toggleHover, setToggleHover] = useState(false)
 
   // Dirty = the editable state differs from the last saved/loaded baseline.
-  // DERIVED, not an effect-set flag, so it is immune to React StrictMode's
-  // double-invoked mount effect (which previously marked every freshly loaded
-  // card dirty and made the member-switch guard fire on every switch). Also
-  // fixes edit-then-revert: reverting to the saved values clears dirty. A seeded
-  // copy-into-new card (rows present, no loadedId) reads dirty by construction,
-  // because its baseline is the empty snapshot but its rows are not empty.
+  // DERIVED from a snapshot, never a flag set in an effect, so an edit that is
+  // reverted reads clean again. A card with no loadedId compares against one
+  // empty row, so copied rows read as unsaved.
   const snapshot = (m: string, d: string, g: boolean, rs: BuilderRow[]) =>
     JSON.stringify({ m, d, g, rows: rs.map((r) => ({ s: r.mealSlot, f: r.foodId ?? null, q: r.qty ?? null })) })
   const baselineRef = useRef(
@@ -138,17 +141,13 @@ export const MealCard = forwardRef<
       initial?.memberId ?? '',
       initial?.dinnerId ?? '',
       initial?.withGate ?? false,
-      // A brand-new card's baseline is a single empty row; a seeded/loaded card's
-      // baseline is what it was seeded/loaded with (so a loaded card is clean, but
-      // a copy-into-new card - seeded rows, no loadedId - is dirty vs the empty
-      // baseline it would otherwise have).
       initial?.loadedId ? (initial?.rows ?? [{ key: 'seed', mealSlot: '1' }]) : [{ key: 'seed', mealSlot: '1' }],
     ),
   )
   const dirty = snapshot(memberId, dinnerId, withGate, rows) !== baselineRef.current
 
-  const pickFood = (rowKey: string, foodId: string) =>
-    setRows((prev) => updateRow(prev, rowKey, { foodId }))
+  const pickFood = (rowKey: string, foodId: string | undefined) =>
+    setRows((prev) => setRowFood(prev, rowKey, foodId))
 
   const toggleSelected = (key: string) =>
     setSelected((prev) => {
@@ -170,54 +169,42 @@ export const MealCard = forwardRef<
 
   const selectedCount = selected.size
 
-  // The selected, complete rows as copy payloads (incomplete rows are skipped,
-  // matching what save persists).
-  const selectedRowsPayload = (): CopyRow[] =>
-    rows
-      .filter((r) => selected.has(r.key) && r.foodId && typeof r.qty === 'number')
-      .map((r) => ({ mealSlot: r.mealSlot, foodId: r.foodId as string, qty: r.qty as number }))
-
-  // ALL complete rows (for duplicating the whole card to a new member).
-  const allRowsPayload = (): CopyRow[] =>
-    rows
-      .filter((r) => r.foodId && typeof r.qty === 'number')
-      .map((r) => ({ mealSlot: r.mealSlot, foodId: r.foodId as string, qty: r.qty as number }))
+  // A row with no food holds nothing to copy.
+  const copyPayload = (from: BuilderRow[]): CopyRow[] =>
+    from.flatMap(({ mealSlot, foodId, qty }) => (foodId ? [{ mealSlot, foodId, qty }] : []))
 
   useImperativeHandle(
     ref,
     () => ({
       isDirty: () => dirty,
-      getSelectedRows: () => selectedRowsPayload(),
       appendRows: (incoming: CopyRow[]) =>
         setRows((prev) => [...prev, ...toBuilderRows(incoming)]),
     }),
-    // dirty + rows + selected must be fresh in the closures.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [dirty, rows, selected],
+    [dirty],
   )
 
   const openCombo = () => {
     const picked = rows.filter((row) => selected.has(row.key) && row.foodId)
     const plain = picked.filter((row) => !foodsById[row.foodId as string]?.isCombo)
     setComboOpen({
+      id: crypto.randomUUID(),
       seed: plain.map((row) => ({ foodId: row.foodId as string, qty: row.qty })),
       excludedComboCount: picked.length - plain.length,
-      replaceableCount: plain.length,
-      collapseKeys: plain.map((row) => row.key),
-      topSlot: plain[0]?.mealSlot ?? '1',
+      sourceRows: plain,
     })
   }
 
   const onComboCreated = (food: PickedFood, replace: boolean) => {
     onFoodCreated(food)
     if (replace && comboOpen) {
-      const comboRow: BuilderRow = {
-        key: crypto.randomUUID(),
-        mealSlot: comboOpen.topSlot,
-        foodId: food.id,
-        qty: 1,
-      }
-      setRows((prev) => collapseRows(prev, comboOpen.collapseKeys, comboRow))
+      const comboRow = { key: crypto.randomUUID(), foodId: food.id, qty: 1 }
+      // A row edited since the dialog opened is not what went into the combo, so
+      // it stays in the grid.
+      const inCombo = (row: BuilderRow) =>
+        comboOpen.sourceRows.some(
+          (source) => source.key === row.key && source.foodId === row.foodId && source.qty === row.qty,
+        )
+      setRows((prev) => collapseRows(prev, prev.filter(inCombo).map((row) => row.key), comboRow))
     }
     setSelected(new Set())
     setComboOpen(null)
@@ -251,7 +238,21 @@ export const MealCard = forwardRef<
   const optionFor = (opts: SelectOption[], value: string) =>
     opts.find((o) => o.value === value) ?? undefined
 
-  const canSave = Boolean(memberId && dinnerId)
+  // The save sends the whole list of rows, so a food left out of it is deleted.
+  const missingAmount = [
+    ...new Set(
+      rows.flatMap((row, index) =>
+        row.foodId && row.qty === undefined
+          ? [foodsById[row.foodId]?.name ?? `the food in row ${index + 1}`]
+          : [],
+      ),
+    ),
+  ]
+
+  const missingFood = rows.flatMap((row, index) => (row.foodCleared ? [`row ${index + 1}`] : []))
+
+  const canSave =
+    Boolean(memberId && dinnerId) && missingAmount.length === 0 && missingFood.length === 0
 
   const save = async () => {
     if (!canSave) return
@@ -263,28 +264,19 @@ export const MealCard = forwardRef<
       dinner: Number(dinnerId),
       withGate,
       rows: rows
-        .filter((r) => r.foodId && typeof r.qty === 'number')
+        .filter((r) => r.foodId)
         .map((r) => ({ mealSlot: r.mealSlot, food: Number(r.foodId), qty: r.qty })),
     }
     try {
-      const res = await fetch(
+      const doc = await writeDoc<Pick<MealDayTemplate, 'id' | 'title'>>(
+        loadedId ? 'PATCH' : 'POST',
         loadedId ? `/api/meal-day-templates/${loadedId}` : '/api/meal-day-templates',
-        {
-          method: loadedId ? 'PATCH' : 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
+        body,
+        'Could not save the template.',
       )
-      const json = (await res.json()) as {
-        doc?: Pick<MealDayTemplate, 'id' | 'title'>
-        errors?: { message?: string }[]
-      }
-      if (!res.ok || !json.doc) {
-        throw new Error(json.errors?.[0]?.message ?? 'Could not save the template.')
-      }
-      setLoadedId(String(json.doc.id))
+      setLoadedId(String(doc.id))
       setSavedOk(true)
+      onSaved(doc)
       // The saved state is the new clean baseline.
       baselineRef.current = snapshot(memberId, dinnerId, withGate, rows)
     } catch (e) {
@@ -300,12 +292,16 @@ export const MealCard = forwardRef<
   // failed delete must not silently vanish a record that still exists.
   const doDelete = async () => {
     if (loadedId) {
-      const res = await fetch(`/api/meal-day-templates/${loadedId}`, {
-        method: 'DELETE',
-        credentials: 'include',
-      })
-      if (!res.ok) {
-        setSaveError('Could not delete this template.')
+      setSaveError(null)
+      try {
+        await writeDoc(
+          'DELETE',
+          `/api/meal-day-templates/${loadedId}`,
+          undefined,
+          'Could not delete this template.',
+        )
+      } catch (e) {
+        setSaveError((e as Error).message)
         setConfirmDelete(false)
         return
       }
@@ -382,7 +378,7 @@ export const MealCard = forwardRef<
           </span>
         </div>
         <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-          {savedOk && !dirty ? (
+          {savedOk && !dirty && canSave ? (
             <span data-testid={k('save-ok')} style={{ color: 'var(--theme-success-500)', fontSize: '0.85rem' }}>
               Saved.
             </span>
@@ -400,7 +396,7 @@ export const MealCard = forwardRef<
             id={k('duplicate-card')}
             buttonStyle="secondary"
             size="small"
-            onClick={() => onDuplicate(allRowsPayload(), dinnerId, withGate)}
+            onClick={() => onDuplicate(copyPayload(rows), dinnerId, withGate)}
           >
             Duplicate to member
           </Button>
@@ -428,6 +424,33 @@ export const MealCard = forwardRef<
           <Button buttonStyle="secondary" size="small" onClick={() => setConfirmDelete(false)}>
             Cancel
           </Button>
+        </div>
+      ) : null}
+
+      {/* All outside the body, because Save and Delete work on a collapsed card too. */}
+      {missingAmount.length > 0 ? (
+        <div
+          data-testid={k('amount-note')}
+          style={{ fontSize: '0.85rem', color: 'var(--theme-error-500)', marginTop: '0.75rem' }}
+        >
+          Give {listNames(missingAmount)} an amount or remove the row before you save.
+        </div>
+      ) : null}
+      {missingFood.length > 0 ? (
+        <div
+          data-testid={k('food-note')}
+          style={{ fontSize: '0.85rem', color: 'var(--theme-error-500)', marginTop: '0.75rem' }}
+        >
+          Pick a food for {listNames(missingFood)} or remove the row before you save.
+        </div>
+      ) : null}
+      {saveError ? (
+        <div
+          role="alert"
+          data-testid={k('save-error')}
+          style={{ color: 'var(--theme-error-500)', marginTop: '0.75rem' }}
+        >
+          {saveError}
         </div>
       ) : null}
 
@@ -486,8 +509,7 @@ export const MealCard = forwardRef<
                       {TARGET_KEYS.map((key) => {
                         const target = targets[key]
                         if (typeof target !== 'number') return null
-                        const value = key === 'carbs' ? totals.netCarbs : totals[key]
-                        const delta = value - target
+                        const delta = comparisonBasis(totals, key) - target
                         const over = delta > 0
                         return (
                           <span key={key} style={{ display: 'inline-flex', gap: '0.35rem', alignItems: 'baseline' }}>
@@ -558,12 +580,6 @@ export const MealCard = forwardRef<
             </div>
           </div>
 
-          {saveError ? (
-            <div data-testid={k('save-error')} style={{ color: 'var(--theme-error-500)', marginBottom: '0.75rem' }}>
-              {saveError}
-            </div>
-          ) : null}
-
           {/* The grid. */}
           <table style={{ width: '100%', borderCollapse: 'collapse' }} data-testid={k('meal-grid')}>
             <thead>
@@ -610,6 +626,7 @@ export const MealCard = forwardRef<
                           options={MEAL_SLOT_OPTIONS}
                           value={optionFor(MEAL_SLOT_OPTIONS, row.mealSlot)}
                           isSearchable={false}
+                          isClearable={false}
                           onChange={(opt) =>
                             opt &&
                             !Array.isArray(opt) &&
@@ -714,18 +731,27 @@ export const MealCard = forwardRef<
                   value={undefined}
                   placeholder={`Copy ${selectedCount} selected to...`}
                   onChange={(opt) =>
-                    opt && !Array.isArray(opt) ? onCopy(String(opt.value), selectedRowsPayload()) : undefined
+                    opt && !Array.isArray(opt)
+                      ? onCopy(String(opt.value), copyPayload(rows.filter((r) => selected.has(r.key))))
+                      : undefined
                   }
                 />
               </div>
             ) : null}
           </div>
+        </div>
+      )}
 
+      {/* Hidden with the body, not unmounted with it: they hold what was typed. */}
+      {comboOpen || newFoodFor ? (
+        <div hidden={collapsed}>
           {comboOpen ? (
             <ComboDialog
+              key={comboOpen.id}
+              scopedId={k}
               seedComponents={comboOpen.seed}
               excludedComboCount={comboOpen.excludedComboCount}
-              replaceableCount={comboOpen.replaceableCount}
+              replaceableCount={comboOpen.sourceRows.length}
               foodsById={foodsById}
               plainFoodOptions={plainFoodOptions}
               onCancel={() => setComboOpen(null)}
@@ -735,6 +761,9 @@ export const MealCard = forwardRef<
 
           {newFoodFor ? (
             <NewFoodDialog
+              // Another row, or another search, is another food. The same row and
+              // text again keeps the figures already typed.
+              key={`${newFoodFor.rowKey}:${newFoodFor.query}`}
               seedName={newFoodFor.query}
               onCancel={() => setNewFoodFor(null)}
               onCreated={(food) => {
@@ -745,7 +774,7 @@ export const MealCard = forwardRef<
             />
           ) : null}
         </div>
-      )}
+      ) : null}
     </div>
   )
 })

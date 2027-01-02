@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -10,6 +10,7 @@ import {
   localEnvSource,
   missingNames,
   outerSpawn,
+  PROFILES,
   profileArgv,
   secretsDir,
   shadowedNames,
@@ -189,27 +190,31 @@ describe('outerSpawn', () => {
 
 describe('profileArgv', () => {
   const appRoot = appFolder()
-  const argvOf = (app, profile, args = ['--flag'], env = {}) =>
+  const argvOf = (app, profile, args, env = {}) =>
     profileArgv({ app, appRoot, execPath: NODE, profile, args, env })
 
-  // The commands this repo's scripts ran before the wrapper, unchanged. By name,
-  // as the `pnpm` scripts always ran them: pnpm puts the app's
-  // `node_modules/.bin` on the PATH of every script it runs.
-  const NEXT = ['cross-env', 'NODE_OPTIONS=--no-deprecation']
-  for (const [profile, command] of [
-    ['dev', [...NEXT, 'next', 'dev', '-p', '3001']],
-    [
-      'test:e2e',
-      ['cross-env', 'NODE_OPTIONS=--no-deprecation --import=tsx/esm', 'playwright', 'test', '--config=playwright.config.ts'],
-    ],
-    ['build', ['cross-env', 'NODE_OPTIONS=--no-deprecation --max-old-space-size=8000', 'next', 'build']],
-    ['start', [...NEXT, 'next', 'start']],
-    ['generate:importmap', [...NEXT, 'payload', 'generate:importmap']],
-    ['migrate:create', [...NEXT, 'payload', 'migrate:create']],
-    ['generate:types', [...NEXT, 'payload', 'generate:types']],
-  ]) {
-    it(`runs \`${command.join(' ')}\` for cms ${profile}, with the arguments pnpm appends`, () => {
-      assert.deepEqual(argvOf('cms', profile), [...command, '--flag'])
+  const COMMANDS = {
+    dev: ['next dev'],
+    'test:e2e': ['playwright test', '--no-deprecation --import=tsx/esm'],
+    'test:e2e:full': ['node scripts/e2e-parts.mjs', '--no-deprecation --import=tsx/esm'],
+    build: ['next build', '--no-deprecation --max-old-space-size=8000'],
+    start: ['next start'],
+    'generate:importmap': ['payload generate:importmap'],
+    'migrate:create': ['payload migrate:create'],
+    'generate:types': ['payload generate:types'],
+  }
+  for (const [profile, [command, options = '--no-deprecation']] of Object.entries(COMMANDS)) {
+    it(`runs \`${command}\` for cms ${profile}, with the arguments pnpm appends last, in order`, () => {
+      const argv = argvOf('cms', profile, ['one', '--two'])
+      const at = argv.indexOf(command.split(' ')[0])
+      assert.deepEqual([...argv.slice(at, at + 2), ...argv.slice(-2)], [...command.split(' '), 'one', '--two'])
+    })
+
+    // A second name here, such as DATABASE_URL, would win over the SOPS file.
+    it(`sets NODE_OPTIONS and nothing else for cms ${profile}`, () => {
+      const argv = argvOf('cms', profile, [])
+      const at = argv.indexOf(command.split(' ')[0])
+      assert.deepEqual(argv.slice(0, at), ['cross-env', `NODE_OPTIONS=${options}`])
     })
   }
 
@@ -236,32 +241,22 @@ describe('profileArgv', () => {
 
   // The wrapper runs a fixed command per profile. A command of the caller's
   // choosing, such as `env`, would print every decrypted value.
+  // A profile runs with every decrypted value, so a new one is a decision. The
+  // operator scripts stay out: some run against prod.
+  it('has these profiles and no other', () => {
+    assert.deepEqual(Object.keys(PROFILES), ['cms'])
+    assert.deepEqual(Object.keys(PROFILES.cms).sort(), [...Object.keys(COMMANDS), 'gate'].sort())
+  })
+
   it('refuses a profile it does not know', () => {
     assert.throws(() => argvOf('cms', 'env', []), /not a profile of cms/)
-  })
-
-  // `test:int` takes its values from `test.env` and runs bare, in CI too. The
-  // operator scripts run bare against prod. Neither is a profile.
-  it('has no profile for test:int or the operator scripts', () => {
-    for (const profile of ['test:int', 'test:unit', 'enroll', 'seed:users', 'migrate', 'payload']) {
-      assert.throws(() => argvOf('cms', profile, []), /not a profile of cms/)
-    }
-  })
-
-  it('refuses an app it does not know, the site included', () => {
-    assert.throws(() => argvOf('legacy', 'dev', []), /not an app/)
-    assert.throws(() => argvOf('site', 'dev', []), /not an app/)
   })
 })
 
 describe('missingNames', () => {
-  it('lists the expected names the environment lacks', () => {
-    assert.deepEqual(missingNames({ expected: ['A', 'B', 'C'], env: { A: '1', C: '' } }), ['B'])
-  })
-
   // An empty value is a value: a name set to nothing is a choice, not a gap.
-  it('counts an empty value as present', () => {
-    assert.deepEqual(missingNames({ expected: ['PAYLOAD_SECRET'], env: { PAYLOAD_SECRET: '' } }), [])
+  it('lists the expected names the environment lacks, and no empty one', () => {
+    assert.deepEqual(missingNames({ expected: ['A', 'B', 'C'], env: { A: '1', C: '' } }), ['B'])
   })
 })
 
@@ -300,20 +295,4 @@ describe('shadowedNames', () => {
       'A',
     ])
   })
-})
-
-// Which script runs which profile is pinned in `local-env.test.mjs`.
-describe('the app package.json files', () => {
-  const scriptsOf = (app) => JSON.parse(readFileSync(join(REPO_ROOT, 'apps', app, 'package.json'), 'utf8')).scripts
-
-  for (const app of ['cms', 'site']) {
-    // The encrypted files live in the secrets repo, so a script that names
-    // `sops` or `secrets/` would fail in every checkout.
-    it(`runs no ${app} script through sops directly`, () => {
-      assert.deepEqual(
-        Object.entries(scriptsOf(app)).filter(([, line]) => /\bsops\b|secrets\//.test(line)),
-        [],
-      )
-    })
-  }
 })

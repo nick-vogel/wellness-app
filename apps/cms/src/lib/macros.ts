@@ -82,6 +82,17 @@ export const netCarbs = (m: Pick<MacroSet, 'carbs' | 'fiber'>): number =>
 export type DayTotals = MacroSet & { netCarbs: number }
 
 /**
+ * The `carbs` target is a NET-carb target (Alex, 2026-07-16): the daily view
+ * shows net carbs and the plan is built to a net number, so every comparison
+ * reads `netCarbs` for the carbs key. Comparing raw carbs put a gross delta
+ * under a net figure (target 206, plan 204 net, "over by 66").
+ */
+export const comparisonBasis = (
+  totals: DayTotals,
+  key: 'calories' | 'protein' | 'carbs' | 'fat',
+): number => (key === 'carbs' ? totals.netCarbs : totals[key])
+
+/**
  * Day totals across rows. Net carbs sums the PER-ROW floored values (a
  * fiber-heavy food contributes 0, never a negative that would offset
  * another food's carbs), per the spec: "totals sum the floored values".

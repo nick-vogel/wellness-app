@@ -8,8 +8,7 @@ import type { MacroSet } from '@/lib/macros'
 // THE THING THIS FILE EXISTS FOR: net carbs floor PER ROW, then sum. A test
 // written against a template with no fiber-heavy row passes whether the code
 // floors per row or floors the aggregate - the two answers are identical. Only a
-// fiber-heavy row sitting BESIDE a carb-heavy one tells them apart. v2 shipped
-// that bug once (in the combo endpoint); this is the same trap one level up.
+// fiber-heavy row sitting BESIDE a carb-heavy one tells them apart.
 
 const macros = (carbs: number, fiber: number, calories = 0): MacroSet => ({
   calories,
@@ -39,8 +38,6 @@ describe('templateTotals (v2 AC 10)', () => {
     expect(totals.carbs).toBe(15)
     expect(totals.fiber).toBe(10)
     expect(totals.netCarbs).toBe(10)
-    // The bug, stated: a fiber-heavy row must not offset another row's carbs.
-    expect(totals.netCarbs).not.toBe(5)
   })
 
   it('counts the SAME food twice when a template lists it twice', () => {
@@ -82,7 +79,6 @@ describe('templateTotals (v2 AC 10)', () => {
     )
 
     expect(totals.calories).toBe(180)
-    expect(Number.isNaN(totals.calories)).toBe(false)
     expect(Number.isNaN(totals.netCarbs)).toBe(false)
   })
 

@@ -20,6 +20,7 @@ struct WellnessSyncApp: App {
                         web.loadIfNeeded()
                         await health.opened()
                         health.offerIfNeeded(on: web.page)
+                        await health.learnAccount()
                     }
                 }
         }

@@ -17,11 +17,21 @@ import {
   verifyChallenge,
   type ChallengePurpose,
 } from './challenge'
-import { findUserByEnrollmentToken } from './enrollment'
-import { createSessionCookie, destroySession } from './sessions'
+import { changeMember } from './changeMember'
+import { findUserByEnrollmentToken, hashEnrollmentToken } from './enrollment'
+import {
+  createSessionCookie,
+  destroySession,
+  prepareSession,
+  removeExpiredSessions,
+} from './sessions'
+import { assertSessionChecked } from './strategy'
 import { expectedOrigins, rpID, rpName } from './webauthn'
 
 type Passkey = NonNullable<User['passkeys']>[number]
+type RegistrationInfo = NonNullable<
+  Awaited<ReturnType<typeof verifyRegistrationResponse>>['registrationInfo']
+>
 
 const json = (data: unknown, status = 200, headers?: Headers) =>
   Response.json(data, { status, headers })
@@ -49,7 +59,8 @@ const registrationOptionsFor = async (user: User) => {
     // credentialId, never userHandle.
     authenticatorSelection: {
       residentKey: 'required',
-      userVerification: 'preferred',
+      // What the verify calls demand by default.
+      userVerification: 'required',
     },
     excludeCredentials: (user.passkeys ?? []).map((p) => ({
       id: p.credentialId,
@@ -58,41 +69,47 @@ const registrationOptionsFor = async (user: User) => {
   })
 }
 
-// Appends the verified credential to the user's passkeys. System-level
-// update: during enrollment there is no req.user yet, and the self-service
-// add path passes userScoped to run through access control instead.
-const appendPasskey = async (
+const optionsResponse = (
   req: PayloadRequest,
-  user: User,
-  registrationInfo: NonNullable<
-    Awaited<ReturnType<typeof verifyRegistrationResponse>>['registrationInfo']
-  >,
-  deviceName: string | undefined,
-  opts: { userScoped: boolean; clearEnrollment: boolean },
-) => {
-  const { credential } = registrationInfo
-  const passkey: Omit<Passkey, 'id'> = {
-    credentialId: credential.id,
-    publicKey: Buffer.from(credential.publicKey).toString('base64url'),
-    counter: credential.counter,
-    transports: credential.transports ?? null,
-    deviceName: deviceName ?? null,
-    createdAt: new Date().toISOString(),
+  options: { challenge: string },
+  purpose: ChallengePurpose,
+): Response =>
+  json(
+    options,
+    200,
+    new Headers({
+      'Set-Cookie': challengeCookie(signChallenge(options.challenge, purpose, req.payload.secret)),
+    }),
+  )
+
+const verifyRegistration = async (
+  body: Record<string, unknown>,
+  expectedChallenge: string,
+): Promise<RegistrationInfo | null> => {
+  try {
+    const verification = await verifyRegistrationResponse({
+      response: body.response as RegistrationResponseJSON,
+      expectedChallenge,
+      expectedOrigin: expectedOrigins,
+      expectedRPID: rpID,
+    })
+    return verification.verified ? verification.registrationInfo : null
+  } catch {
+    return null
   }
-  const data: Record<string, unknown> = {
-    passkeys: [...(user.passkeys ?? []), passkey],
-  }
-  if (opts.clearEnrollment) {
-    // Single-use: consume the link on successful registration.
-    data.enrollment = { tokenHash: null, tokenExpiresAt: null }
-  }
-  return req.payload.update({
-    collection: 'users',
-    id: user.id,
-    data,
-    ...(opts.userScoped ? { req, overrideAccess: false } : {}),
-  })
 }
+
+const passkeyFrom = (
+  { credential }: RegistrationInfo,
+  deviceName: unknown,
+): Omit<Passkey, 'id'> => ({
+  credentialId: credential.id,
+  publicKey: Buffer.from(credential.publicKey).toString('base64url'),
+  counter: credential.counter,
+  transports: credential.transports ?? null,
+  deviceName: (deviceName as string | undefined) ?? null,
+  createdAt: new Date().toISOString(),
+})
 
 const enrollOptions: Endpoint = {
   path: '/passkey/enroll/options',
@@ -106,12 +123,7 @@ const enrollOptions: Endpoint = {
     if (!user) return json({ error: 'invalid or expired enrollment link' }, 401)
 
     const options = await registrationOptionsFor(user)
-    const headers = new Headers()
-    headers.append(
-      'Set-Cookie',
-      challengeCookie(signChallenge(options.challenge, 'register', req.payload.secret)),
-    )
-    return json(options, 200, headers)
+    return optionsResponse(req, options, 'register')
   },
 }
 
@@ -129,29 +141,29 @@ const enrollVerify: Endpoint = {
     const expectedChallenge = readChallenge(req, 'register')
     if (!expectedChallenge) return json({ error: 'missing or expired challenge' }, 400)
 
-    let verification: Awaited<ReturnType<typeof verifyRegistrationResponse>>
-    try {
-      verification = await verifyRegistrationResponse({
-        response: body.response as RegistrationResponseJSON,
-        expectedChallenge,
-        expectedOrigin: expectedOrigins,
-        expectedRPID: rpID,
-      })
-    } catch {
-      return json({ error: 'registration verification failed' }, 401)
-    }
-    if (!verification.verified || !verification.registrationInfo) {
-      return json({ error: 'registration verification failed' }, 401)
-    }
+    const registered = await verifyRegistration(body, expectedChallenge)
+    if (!registered) return json({ error: 'registration verification failed' }, 401)
 
-    await appendPasskey(req, user, verification.registrationInfo, body.deviceName as string | undefined, {
-      userScoped: false,
-      clearEnrollment: true,
-    })
+    // System-level: there is no req.user yet, the link is the authorization. A
+    // second device may have used the link since the lookup above. The link, the
+    // passkey and the session change in one write, so a failure leaves the link
+    // working.
+    const passkey = passkeyFrom(registered, body.deviceName)
+    const { session, cookie } = await prepareSession(req.payload, user)
+    const enrolled = await changeMember(req, user.id, (current) =>
+      current.enrollment?.tokenHash === hashEnrollmentToken(token)
+        ? {
+            passkeys: [...(current.passkeys ?? []), passkey],
+            sessions: [...removeExpiredSessions(current.sessions ?? []), session],
+            enrollment: { tokenHash: null, tokenExpiresAt: null },
+          }
+        : null,
+    )
+    if (!enrolled) return json({ error: 'invalid or expired enrollment link' }, 401)
 
     // Signed in immediately after enrollment.
     const headers = new Headers()
-    headers.append('Set-Cookie', await createSessionCookie(req.payload, user))
+    headers.append('Set-Cookie', cookie)
     headers.append('Set-Cookie', clearChallengeCookie())
     return json({ ok: true }, 200, headers)
   },
@@ -164,14 +176,9 @@ const loginOptions: Endpoint = {
     // No allowCredentials: discoverable credentials identify the member.
     const options = await generateAuthenticationOptions({
       rpID,
-      userVerification: 'preferred',
+      userVerification: 'required',
     })
-    const headers = new Headers()
-    headers.append(
-      'Set-Cookie',
-      challengeCookie(signChallenge(options.challenge, 'authenticate', req.payload.secret)),
-    )
-    return json(options, 200, headers)
+    return optionsResponse(req, options, 'authenticate')
   },
 }
 
@@ -218,17 +225,21 @@ const loginVerify: Endpoint = {
     }
     if (!verification.verified) return json({ error: 'authentication verification failed' }, 401)
 
-    await req.payload.update({
-      collection: 'users',
-      id: user.id,
-      data: {
-        passkeys: (user.passkeys ?? []).map((p) =>
+    // The passkey may have been removed since the lookup above. Two sign-ins can
+    // finish out of order, so the counter only goes up.
+    const { newCounter } = verification.authenticationInfo
+    const signedIn = await changeMember(req, user.id, (current) => {
+      const passkeys = current.passkeys ?? []
+      if (!passkeys.some((p) => p.credentialId === passkey.credentialId)) return null
+      return {
+        passkeys: passkeys.map((p) =>
           p.credentialId === passkey.credentialId
-            ? { ...p, counter: verification.authenticationInfo.newCounter }
+            ? { ...p, counter: Math.max(p.counter, newCounter) }
             : p,
         ),
-      },
+      }
     })
+    if (!signedIn) return json({ error: 'unknown credential' }, 401)
 
     const headers = new Headers()
     headers.append('Set-Cookie', await createSessionCookie(req.payload, user))
@@ -250,12 +261,7 @@ const addOptions: Endpoint = {
       overrideAccess: false,
     })) as User
     const options = await registrationOptionsFor(user)
-    const headers = new Headers()
-    headers.append(
-      'Set-Cookie',
-      challengeCookie(signChallenge(options.challenge, 'register', req.payload.secret)),
-    )
-    return json(options, 200, headers)
+    return optionsResponse(req, options, 'register')
   },
 }
 
@@ -269,32 +275,16 @@ const addVerify: Endpoint = {
     const expectedChallenge = readChallenge(req, 'register')
     if (!expectedChallenge) return json({ error: 'missing or expired challenge' }, 400)
 
-    const user = (await req.payload.findByID({
-      collection: 'users',
-      id: req.user.id,
+    const registered = await verifyRegistration(body, expectedChallenge)
+    if (!registered) return json({ error: 'registration verification failed' }, 401)
+
+    const passkey = passkeyFrom(registered, body.deviceName)
+    await changeMember(
       req,
-      overrideAccess: false,
-    })) as User
-
-    let verification: Awaited<ReturnType<typeof verifyRegistrationResponse>>
-    try {
-      verification = await verifyRegistrationResponse({
-        response: body.response as RegistrationResponseJSON,
-        expectedChallenge,
-        expectedOrigin: expectedOrigins,
-        expectedRPID: rpID,
-      })
-    } catch {
-      return json({ error: 'registration verification failed' }, 401)
-    }
-    if (!verification.verified || !verification.registrationInfo) {
-      return json({ error: 'registration verification failed' }, 401)
-    }
-
-    await appendPasskey(req, user, verification.registrationInfo, body.deviceName as string | undefined, {
-      userScoped: true,
-      clearEnrollment: false,
-    })
+      req.user.id,
+      (current) => ({ passkeys: [...(current.passkeys ?? []), passkey] }),
+      { overrideAccess: false },
+    )
 
     const headers = new Headers()
     headers.append('Set-Cookie', clearChallengeCookie())
@@ -306,6 +296,7 @@ const logout: Endpoint = {
   path: '/logout',
   method: 'post',
   handler: async (req) => {
+    await assertSessionChecked(req)
     const headers = new Headers()
     const authConfig = req.payload.collections.users.config.auth
     headers.append(
@@ -317,17 +308,7 @@ const logout: Endpoint = {
     )
     if (req.user) {
       const sid = (req.user as { _sid?: string })._sid
-      if (sid) {
-        // User-scoped in spirit: only ever touches the caller's own row.
-        const user = (await req.payload.findByID({
-          collection: 'users',
-          id: req.user.id,
-          req,
-          overrideAccess: false,
-          showHiddenFields: true,
-        })) as User
-        await destroySession(req.payload, user, sid)
-      }
+      if (sid) await destroySession(req, req.user.id, sid)
     }
     return json({ ok: true }, 200, headers)
   },

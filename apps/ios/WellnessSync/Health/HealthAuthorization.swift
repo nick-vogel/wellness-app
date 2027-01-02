@@ -10,7 +10,8 @@ enum HealthAccess: Equatable, Sendable {
 }
 
 protocol HealthAuthorizing: Sendable {
-    func access() async -> HealthAccess
+    /// Throws when Health couldn't say, which is not the same as `notRequested`.
+    func access() async throws -> HealthAccess
     func request() async throws
 }
 
@@ -18,12 +19,12 @@ struct HealthAuthorization: HealthAuthorizing, Sendable {
     let store: HKHealthStore
 
     private static var readTypes: Set<HKObjectType> {
-        [HKQuantityType(.bodyMass), HKQuantityType(.activeEnergyBurned), HKQuantityType(.stepCount)]
+        Set(BackgroundDeliveryController.observedTypes.map { HKQuantityType($0.type) })
     }
 
-    func access() async -> HealthAccess {
+    func access() async throws -> HealthAccess {
         guard HKHealthStore.isHealthDataAvailable() else { return .unavailable }
-        let status = try? await store.statusForAuthorizationRequest(toShare: [], read: Self.readTypes)
+        let status = try await store.statusForAuthorizationRequest(toShare: [], read: Self.readTypes)
         return status == .unnecessary ? .requested : .notRequested
     }
 

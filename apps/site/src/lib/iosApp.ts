@@ -10,7 +10,7 @@ type AppWindow = Window & {
   }
 }
 
-const HEALTH_SYNCED = 'wellness:health-synced'
+export const HEALTH_SYNCED = 'wellness:health-synced'
 
 const appHandler = () => (window as AppWindow).webkit?.messageHandlers?.wellness
 

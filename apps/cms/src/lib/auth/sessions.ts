@@ -1,33 +1,32 @@
 import crypto from 'crypto'
-import { generatePayloadCookie, jwtSign, type Payload } from 'payload'
+import {
+  createLocalReq,
+  generatePayloadCookie,
+  jwtSign,
+  type Payload,
+  type PayloadRequest,
+} from 'payload'
 
 import type { User } from '@/payload-types'
+import { changeMember } from './changeMember'
 
-export type Session = {
-  id: string
-  createdAt?: string | null
-  expiresAt: string
-}
-
-// Payload's useSessions field is internal: it exists on the row at runtime
-// (with showHiddenFields) but is excluded from the generated User type.
-export type UserWithSessions = User & { sessions?: Session[] | null }
+type Session = NonNullable<User['sessions']>[number]
 
 export function removeExpiredSessions(sessions: Session[]): Session[] {
   const now = new Date()
   return sessions.filter(({ expiresAt }) => new Date(expiresAt) > now)
 }
 
-// Registers a session on the user and mints Payload's STANDARD token cookie
-// via jwtSign + generatePayloadCookie (the custom-auth example's issuance
-// path), so the admin panel and REST layer see exactly the cookie they
-// expect. The sessions-array write is manual on purpose: Payload's
+// Mints Payload's STANDARD token cookie via jwtSign + generatePayloadCookie
+// (the custom-auth example's issuance path), so the admin panel and REST layer
+// see exactly the cookie they expect. The caller saves the session: the cookie
+// is no good until it does. That write is manual on purpose: Payload's
 // addSessionToUser hardcodes `_strategy: 'local-jwt'`, wrong metadata with
-// the local strategy disabled. It goes through payload.update (system-level,
-// operation merges with the full row), NOT payload.db.updateOne: on the
-// postgres adapter the raw updateOne rewrites ALL array relations, deleting
-// any array (passkeys!) absent from its data.
-export async function createSessionCookie(payload: Payload, user: User): Promise<string> {
+// the local strategy disabled.
+export async function prepareSession(
+  payload: Payload,
+  user: Pick<User, 'id' | 'email'>,
+): Promise<{ session: Session; cookie: string }> {
   const authConfig = payload.collections.users.config.auth
   const now = new Date()
   const expiresAt = new Date(now.getTime() + authConfig.tokenExpiration * 1000)
@@ -37,14 +36,6 @@ export async function createSessionCookie(payload: Payload, user: User): Promise
     createdAt: now.toISOString(),
     expiresAt: expiresAt.toISOString(),
   }
-  const existing = (user as UserWithSessions).sessions ?? []
-  const sessions = [...removeExpiredSessions(existing), session]
-
-  await payload.update({
-    collection: 'users',
-    id: user.id,
-    data: { sessions },
-  })
 
   const { token } = await jwtSign({
     fieldsToSign: {
@@ -57,19 +48,31 @@ export async function createSessionCookie(payload: Payload, user: User): Promise
     tokenExpiration: authConfig.tokenExpiration,
   })
 
-  return generatePayloadCookie({
+  const cookie = generatePayloadCookie({
     collectionAuthConfig: authConfig,
     cookiePrefix: payload.config.cookiePrefix,
     token: token!,
   })
+  return { session, cookie }
 }
 
-export async function destroySession(payload: Payload, user: User, sid: string): Promise<void> {
-  const existing = (user as UserWithSessions).sessions ?? []
-  const sessions = removeExpiredSessions(existing).filter((s) => s.id !== sid)
-  await payload.update({
-    collection: 'users',
-    id: user.id,
-    data: { sessions },
-  })
+export async function createSessionCookie(
+  payload: Payload,
+  user: Pick<User, 'id' | 'email'>,
+): Promise<string> {
+  const { session, cookie } = await prepareSession(payload, user)
+  await changeMember(await createLocalReq({}, payload), user.id, (current) => ({
+    sessions: [...removeExpiredSessions(current.sessions ?? []), session],
+  }))
+  return cookie
+}
+
+export async function destroySession(
+  req: PayloadRequest,
+  userId: User['id'],
+  sid: string,
+): Promise<void> {
+  await changeMember(req, userId, (current) => ({
+    sessions: removeExpiredSessions(current.sessions ?? []).filter((s) => s.id !== sid),
+  }))
 }

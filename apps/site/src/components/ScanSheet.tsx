@@ -2,21 +2,26 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { ScanPrefill } from '@wellness/open-food-facts'
 
-import { lookUpBarcode, type PreviousCheck, type ScanReason } from '@/lib/scan'
+import {
+  lookUpBarcode,
+  type FoodOption,
+  type PreviousCheck,
+  type ScanLookup,
+  type ScanReason,
+} from '@/lib/scan'
 
 // The scan sheet (v2 AC 17, 18, 19, 20).
 //
-// Four outcomes, and every one of them lands on the SAME confirm-and-correct
-// form, so there is exactly one save path and no branch can dead-end:
+// Four outcomes. On the daily view every one of them lands on the SAME
+// confirm-and-correct form, unless the barcode already has a food, so there is
+// exactly one save path and no branch can dead-end:
 //   1. barcode hit        -> the form, prefilled
 //   2. barcode miss       -> the form, empty (the barcode is kept, not lost)
 //   3. undecodable        -> the member gives up; the form, empty
 //   4. camera denied/none -> the form, empty, with a plain explanation
 //
-// AC 20: the image NEVER leaves the phone. Frames are decoded on-device and the
-// only thing that goes out is a barcode string. It now goes to OUR CMS rather
-// than straight to Open Food Facts (ADR 0001), which also records the scan. There
-// is still no upload and no blob: an image never leaves the device.
+// AC 20: the image NEVER leaves the phone. Frames are decoded on-device, and the
+// only thing that goes out is a barcode string, to our cms (ADR 0001).
 
 export type ScanOutcome = {
   prefill: ScanPrefill | null
@@ -29,11 +34,10 @@ export type ScanOutcome = {
    * rate limit means we never asked.
    */
   reason: ScanReason | null
-  /**
-   * The food that already carries this barcode, answered in the SAME round trip
-   * as the reading, so no surface needs a second `/foods` request to find it.
-   */
+  /** The food that already carries this barcode. */
   existingFoodId: number | null
+  /** That food's row, when the page that scanned has it. */
+  existingFood?: FoodOption
   /** The earlier check of this packet, so the screen can name it. */
   previous: PreviousCheck | null
 }
@@ -44,9 +48,11 @@ const NO_LOOKUP = { prefill: null, existingFoodId: null, previous: null } as con
 type Phase = 'starting' | 'scanning' | 'looking-up' | 'denied' | 'no-camera'
 
 export function ScanSheet({
+  ask = lookUpBarcode,
   onDone,
   onClose,
 }: {
+  ask?: (barcode: string) => Promise<ScanLookup>
   onDone: (outcome: ScanOutcome) => void
   onClose: () => void
 }) {
@@ -62,6 +68,18 @@ export function ScanSheet({
   // stays on with nothing showing it, and two decode loops run at once. A stale
   // session checks this counter after every await and shuts itself down.
   const genRef = useRef(0)
+  // A lookup is running, so the camera has done its job. Restarting it would read
+  // the same packet again and record a second scan.
+  const lookingUpRef = useRef(false)
+  // The parent passes a new `ask` and `onDone` on every render. Held in refs so a
+  // render never reaches the camera effect below, which would restart the camera,
+  // and so a late answer goes to the current `onDone`.
+  const askRef = useRef(ask)
+  const onDoneRef = useRef(onDone)
+  useEffect(() => {
+    askRef.current = ask
+    onDoneRef.current = onDone
+  }, [ask, onDone])
 
   const [phase, setPhase] = useState<Phase>('starting')
 
@@ -90,15 +108,16 @@ export function ScanSheet({
       if (doneRef.current) return
       doneRef.current = true
       stop()
-      onDone(outcome)
+      onDoneRef.current(outcome)
     },
-    [onDone, stop],
+    [stop],
   )
 
   const lookUp = useCallback(
     async (barcode: string) => {
+      lookingUpRef.current = true
       setPhase('looking-up')
-      const result = await lookUpBarcode(barcode)
+      const result = await askRef.current(barcode)
       if (!result.ok) {
         // We never got an answer, so this is NOT a miss and must not be worded
         // as one. The barcode is still kept, so nothing is lost.
@@ -112,6 +131,7 @@ export function ScanSheet({
         barcode,
         reason: result.reason,
         existingFoodId: result.existingFoodId,
+        existingFood: result.existingFood,
         previous: result.previous,
       })
     },
@@ -119,6 +139,9 @@ export function ScanSheet({
   )
 
   useEffect(() => {
+    // Set again here because the cleanup below ends the scan, and StrictMode runs
+    // that cleanup once before the real mount.
+    doneRef.current = false
     let cancelled = false
     const canvas = document.createElement('canvas')
 
@@ -227,7 +250,7 @@ export function ScanSheet({
       if (cancelled || doneRef.current) return
       if (document.visibilityState === 'hidden') {
         stop()
-      } else {
+      } else if (!lookingUpRef.current) {
         void start()
       }
     }
@@ -235,6 +258,8 @@ export function ScanSheet({
 
     return () => {
       cancelled = true
+      // Leaving the page is a cancel too: a lookup still running opens nothing.
+      doneRef.current = true
       document.removeEventListener('visibilitychange', onVisibility)
       stop()
     }
@@ -314,6 +339,8 @@ export function ScanSheet({
           <button
             type="button"
             onClick={() => {
+              // A lookup may still be running, and its answer must open nothing.
+              doneRef.current = true
               stop()
               onClose()
             }}

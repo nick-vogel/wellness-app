@@ -3,6 +3,8 @@ import type { PayloadRequest } from 'payload'
 import { dateStringInTz, todayInHousehold } from './day'
 import type { RawWeightReading } from './weight'
 
+const PAGE_SIZE = 100
+
 export type ReadingsSoFar = {
   count: number
   /** Days with a reading, up to today in the household's zone. */
@@ -29,8 +31,10 @@ export const loadOwnWeightReadings = async (
       collection: 'weight-readings',
       where: { member: { equals: req.user!.id } },
       sort: '-recordedAt',
-      limit: 100,
+      limit: PAGE_SIZE,
       page,
+      // No count of every reading: a page under its limit is the last one.
+      pagination: false,
       depth: 0,
       req,
       overrideAccess: false,
@@ -48,7 +52,7 @@ export const loadOwnWeightReadings = async (
       })
     }
 
-    if (!batch.hasNextPage || oldestDay === null) return collected
+    if (batch.docs.length < PAGE_SIZE || oldestDay === null) return collected
     if (isEnough({ count: collected.length, distinctDays: days.size, oldestDay })) return collected
   }
 }

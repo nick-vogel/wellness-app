@@ -4,18 +4,20 @@ import {
   HOOK_TIMEOUT,
   PHONE,
   api,
+  clearOwnWeightDeletions,
   enrollAndLand,
   gotoHydrated,
   householdDaysAgoIso,
   myUser,
   resetOwnWeight,
 } from './helpers'
-import { CMS_URL, SITE_URL } from './helpers/urls'
+import { SITE_URL } from './helpers/urls'
 
 // wellness#53 in the browser: opt-in weight tracker toggle, conditional header
 // links without overflow at 390 px and 375 px, quick entry, summary cards,
-// 90-day SVG chart, same-day second reading notice, zero-drift edit, delete,
-// and cross-member privacy.
+// 90-day SVG chart, same-day second reading notice, zero-drift edit and delete.
+// Who may read a reading is covered by weight-access.int.spec.ts and
+// weight-endpoints.int.spec.ts.
 
 const assertHeaderFitsWithoutOverlap = async (page: Page, path: string, width: number) => {
   await page.setViewportSize({ width, height: 844 })
@@ -74,12 +76,11 @@ const assertHeaderFitsWithoutOverlap = async (page: Page, path: string, width: n
 
 test.afterAll(async ({ browser }) => {
   test.setTimeout(HOOK_TIMEOUT)
-  for (const email of ['alex@example.com', 'sam@example.com']) {
-    const ctx = await browser.newContext({ viewport: PHONE })
-    const page = await enrollAndLand(ctx, email)
-    await resetOwnWeight(page)
-    await ctx.close()
-  }
+  const ctx = await browser.newContext({ viewport: PHONE })
+  const alex = await enrollAndLand(ctx, 'alex@example.com')
+  await resetOwnWeight(alex)
+  await clearOwnWeightDeletions(alex)
+  await ctx.close()
 })
 
 test('opt-in toggle, header layout at 390px and 375px, quick entry, chart, zero-drift edit, and delete', async ({
@@ -98,6 +99,22 @@ test('opt-in toggle, header layout at 390px and 375px, quick entry, chart, zero-
       await gotoHydrated(alex, `${SITE_URL}${path}`)
       await expect(alex.locator('header').getByRole('link', { name: 'Weight' })).toHaveCount(0)
     }
+    // Beside a name of two words, each button keeps its word and its padding.
+    await gotoHydrated(alex, `${SITE_URL}/`)
+    const squeezed = await alex.locator('header').evaluate((header) => {
+      header.querySelector('span')!.textContent = 'Alex Example'
+      return [...header.querySelectorAll('a')]
+        .filter((link) => {
+          const word = document.createRange()
+          word.selectNodeContents(link)
+          const { paddingLeft, paddingRight } = getComputedStyle(link)
+          const needed =
+            word.getBoundingClientRect().width + parseFloat(paddingLeft) + parseFloat(paddingRight)
+          return link.getBoundingClientRect().width < needed - 1
+        })
+        .map((link) => link.textContent)
+    })
+    expect(squeezed).toEqual([])
     await gotoHydrated(alex, `${SITE_URL}/weight`)
     await expect(alex.getByTestId('weight-disabled')).toBeVisible()
 
@@ -129,6 +146,17 @@ test('opt-in toggle, header layout at 390px and 375px, quick entry, chart, zero-
     await expect(alex.getByTestId('weight-average-card')).toContainText('No weigh-ins yet')
     await expect(alex.getByTestId('weight-chart-empty')).toBeVisible()
 
+    // A year typed as 26 is in the field as 0026, and is refused, not saved as 1926.
+    await alex.getByLabel('Weight (lb)').fill('170')
+    await alex.getByRole('button', { name: 'Change date and time' }).click()
+    await alex.getByLabel('Date and time').fill('0026-12-20T08:00')
+    await alex.getByRole('button', { name: 'Log weight' }).click()
+    await expect(alex.getByRole('alert')).toHaveText(
+      'Check the date and time. The year must be 1900 or later.',
+    )
+    await gotoHydrated(alex, `${SITE_URL}/weight`)
+    await expect(alex.getByTestId('weight-average-card')).toContainText('No weigh-ins yet')
+
     // Record first reading with one number (defaults to now).
     await alex.getByLabel('Weight (lb)').fill('164.6')
     await Promise.all([
@@ -155,11 +183,12 @@ test('opt-in toggle, header layout at 390px and 375px, quick entry, chart, zero-
     // household day the assertions below count.
     const { timezone } = await api<{ timezone: string }>(alex, '/api/weight/summary')
     const rawKg = 76.475674 // ~168.6 lb (exact raw kg not matching 1-dp)
+    const rawRecordedAt = householdDaysAgoIso(timezone, 10, 12)
     const rawManual = await api<{ doc: { id: number } }>(alex, '/api/weight-readings', {
       method: 'POST',
       body: JSON.stringify({
         member: alexMe.id,
-        recordedAt: householdDaysAgoIso(timezone, 10, 12),
+        recordedAt: rawRecordedAt,
         weightKg: rawKg,
         source: 'manual',
       }),
@@ -218,12 +247,9 @@ test('opt-in toggle, header layout at 390px and 375px, quick entry, chart, zero-
     // Restore untouched weight text and change only the time: stored weightKg must not drift.
     await editWeightInput.fill(originalEditText)
     const editTimeInput = rawItem.getByLabel('Date and time')
-    const currentLocalTime = await editTimeInput.inputValue()
-    const shiftedTime = currentLocalTime.endsWith(':00')
-      ? `${currentLocalTime.slice(0, -2)}15`
-      : `${currentLocalTime.slice(0, -2)}00`
-    await editTimeInput.fill(shiftedTime)
-    await Promise.all([
+    await expect(editTimeInput).toHaveValue(/T12:00$/)
+    await editTimeInput.fill((await editTimeInput.inputValue()).replace(/:00$/, ':15'))
+    const [timeEdit] = await Promise.all([
       alex.waitForResponse(
         (res) =>
           res.url().includes(`/api/weight/readings/${rawManual.doc.id}`) &&
@@ -231,10 +257,12 @@ test('opt-in toggle, header layout at 390px and 375px, quick entry, chart, zero-
       ),
       rawItem.getByRole('button', { name: 'Save' }).click(),
     ])
-    const afterTimeEdit = await api<{ weightKg: number }>(
+    expect(timeEdit.status()).toBe(200)
+    const afterTimeEdit = await api<{ recordedAt: string; weightKg: number }>(
       alex,
       `/api/weight-readings/${rawManual.doc.id}`,
     )
+    expect(Date.parse(afterTimeEdit.recordedAt) - Date.parse(rawRecordedAt)).toBe(15 * 60_000)
     expect(afterTimeEdit.weightKg).toBe(rawKg)
 
     // Edit weight on the later same-day manual reading, then delete it.
@@ -266,72 +294,5 @@ test('opt-in toggle, header layout at 390px and 375px, quick entry, chart, zero-
   } finally {
     await resetOwnWeight(alex)
     await ctx.close()
-  }
-})
-
-test('other member sees nothing new with tracker off and gets nothing through REST, GraphQL, or custom endpoints', async ({
-  browser,
-}, testInfo) => {
-  testInfo.setTimeout(180_000)
-  const alexCtx = await browser.newContext({ viewport: PHONE })
-  const samCtx = await browser.newContext({ viewport: PHONE })
-  const alex = await enrollAndLand(alexCtx, 'alex@example.com')
-  const sam = await enrollAndLand(samCtx, 'sam@example.com')
-
-  try {
-    await resetOwnWeight(alex)
-    await resetOwnWeight(sam)
-
-    const created = await api<{ id: number }>(alex, '/api/weight/readings', {
-      method: 'POST',
-      body: JSON.stringify({ weightLbs: 165.4 }),
-    })
-
-    // Sam leaves tracker off: sees no Weight link anywhere.
-    for (const path of ['/', '/workouts', '/account']) {
-      await gotoHydrated(sam, `${SITE_URL}${path}`)
-      await expect(sam.locator('header').getByRole('link', { name: 'Weight' })).toHaveCount(0)
-    }
-
-    // Sam queries REST, GraphQL, and custom weight endpoints: gets zero readings / 404.
-    const probe = await sam.evaluate(
-      async ({ cms, id }) => {
-        const listRes = await fetch(`${cms}/api/weight-readings`, { credentials: 'include' })
-        const listBody = await listRes.json()
-
-        const byIdRes = await fetch(`${cms}/api/weight-readings/${id}`, { credentials: 'include' })
-
-        const gqlRes = await fetch(`${cms}/api/graphql`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            query: 'query { WeightReadings { docs { id weightKg } totalDocs } }',
-          }),
-        })
-        const gqlBody = await gqlRes.json()
-
-        const summaryRes = await fetch(`${cms}/api/weight/summary`, { credentials: 'include' })
-        const summaryBody = await summaryRes.json()
-
-        return {
-          listDocs: listBody.docs,
-          byIdStatus: byIdRes.status,
-          gqlDocs: gqlBody.data?.WeightReadings?.docs ?? [],
-          summaryReadings: summaryBody.readings,
-        }
-      },
-      { cms: CMS_URL, id: created.id },
-    )
-
-    expect(probe.listDocs).toEqual([])
-    expect(probe.byIdStatus).toBe(404)
-    expect(probe.gqlDocs).toEqual([])
-    expect(probe.summaryReadings).toEqual([])
-  } finally {
-    await resetOwnWeight(alex)
-    await resetOwnWeight(sam)
-    await alexCtx.close()
-    await samCtx.close()
   }
 })

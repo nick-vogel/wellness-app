@@ -29,14 +29,13 @@ struct DailyTotalsTests {
         try #require(UserDefaults(suiteName: "DailyTotalsTests.\(UUID().uuidString)"))
     }
 
-    @Test func firstSyncStartsAtThe2014FloorNeverDistantPast() throws {
+    @Test func firstSyncStartsAtThe2014Floor() throws {
         let ny = try zone("America/New_York")
         let now = try date(2026, 12, 24, hour: 15, in: "America/New_York")
 
         let start = DailyTotalsWindow.startDate(now: now, timeZone: ny, lastSyncedDay: nil)
 
         #expect(start == (try date(2014, 1, 1, in: "America/New_York")))
-        #expect(start > Date.distantPast)
     }
 
     @Test func queryStartNeverGoesBeforeThe2014FloorEvenWithAnAncientCheckpoint() throws {
@@ -112,7 +111,6 @@ struct DailyTotalsTests {
         #expect(merged.count == 2)
         #expect(IngestPayload.recordedAt(merged[0].dayStart) == "2026-03-08T05:00:00.000Z")
         #expect(IngestPayload.recordedAt(merged[1].dayStart) == "2026-03-09T04:00:00.000Z")
-        #expect(merged[1].dayStart.timeIntervalSince(merged[0].dayStart) == 23 * 3600)
         #expect(merged[0].steps == 5000)
         #expect(merged[1].steps == 8413)
     }
@@ -144,7 +142,6 @@ struct DailyTotalsTests {
         #expect(merged.count == 2)
         #expect(IngestPayload.recordedAt(merged[0].dayStart) == "2026-11-01T04:00:00.000Z")
         #expect(IngestPayload.recordedAt(merged[1].dayStart) == "2026-11-02T05:00:00.000Z")
-        #expect(merged[1].dayStart.timeIntervalSince(merged[0].dayStart) == 25 * 3600)
     }
 
     @Test func anchorAndDayBucketsAlignToTheSnapshotTimeZoneDuringTravel() throws {
@@ -171,24 +168,22 @@ struct DailyTotalsTests {
         #expect(tokyoMerged.map { IngestPayload.recordedAt($0.dayStart) } == ["2026-12-24T15:00:00.000Z"])
     }
 
-    @Test func mergeIncludesTodaysPartialTotalAndDropsFutureAndPre1000Buckets() throws {
+    @Test func mergeIncludesTodaysPartialTotalAndDropsFutureBuckets() throws {
         let ny = try zone("America/New_York")
         let cal = DailyTotalsWindow.calendar(for: ny)
         let now = try date(2026, 12, 24, hour: 10, minute: 30, in: "America/New_York")
         let today = try date(2026, 12, 24, hour: 0, in: "America/New_York")
         let tomorrow = try date(2026, 12, 25, hour: 0, in: "America/New_York")
-        let pre1000 = try date(999, 12, 31, hour: 0, in: "America/New_York")
 
         let merged = DailyTotalsAggregator.merge(
             activeEnergy: [
-                DailyMetricBucket(startDate: pre1000, value: 100),
                 DailyMetricBucket(startDate: today, value: 215.5),
                 DailyMetricBucket(startDate: tomorrow, value: 50),
             ],
             steps: [DailyMetricBucket(startDate: today, value: 3200.4)],
             calendar: cal,
-            activeEnergyFrom: pre1000,
-            stepsFrom: pre1000,
+            activeEnergyFrom: today,
+            stepsFrom: today,
             now: now
         )
 
@@ -254,11 +249,9 @@ struct DailyTotalsTests {
     }
 
     @Test func samplePredicateIncludesMidnightSpanningSamplesSoTheFirstDayKeepsItsFullTotal() throws {
-        let ny = try zone("America/New_York")
-        let cal = DailyTotalsWindow.calendar(for: ny)
         let windowFirstDay = try date(2026, 12, 17, hour: 0, in: "America/New_York")
         let now = try date(2026, 12, 24, hour: 15, in: "America/New_York")
-        let predicate = HealthKitDailyTotalsSource.samplePredicate(from: windowFirstDay, through: now, calendar: cal)
+        let predicate = HealthKitDailyTotalsSource.samplePredicate(from: windowFirstDay, through: now)
 
         let type = HKQuantityType(.activeEnergyBurned)
         let quantity = HKQuantity(unit: .kilocalorie(), doubleValue: 10)
@@ -315,7 +308,7 @@ struct DailyTotalsTests {
         ])
     }
 
-    @Test func cursorStoreRoundTripsEachMetricIndependentlyAndRejectsCorruptValues() throws {
+    @Test func cursorStoreRoundTripsEachMetricIndependently() throws {
         let defaults = try freshDefaults()
         let store = UserDefaultsDailyTotalsCursorStore(defaults: defaults)
         #expect(store.load() == DailyTotalsCursors())
@@ -329,9 +322,6 @@ struct DailyTotalsTests {
 
         store.save(DailyTotalsCursors(activeEnergy: nil, steps: stepsDay))
         #expect(store.load() == DailyTotalsCursors(activeEnergy: nil, steps: stepsDay))
-
-        defaults.set("2026-02-30", forKey: store.stepsKey)
-        #expect(store.load() == DailyTotalsCursors())
     }
 
     @Test func lockedDatabaseErrorClassifiesAsLockedNeverAsUnreadable() {

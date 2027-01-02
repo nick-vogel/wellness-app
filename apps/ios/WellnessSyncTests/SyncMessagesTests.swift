@@ -37,39 +37,39 @@ struct SyncMessagesTests {
     }
 
     @Test func oneSentWeightIsSingular() {
-        #expect(SyncMessages.outcome(.synced(SyncCounts(sent: 1, created: 1, firstSync: false))) == "1 new weight sent.")
+        #expect(SyncMessages.outcome(.synced(SyncCounts(sent: 1, firstSync: false))) == "1 new weight sent.")
     }
 
     @Test func severalSentWeightsArePlural() {
-        #expect(SyncMessages.outcome(.synced(SyncCounts(sent: 2, created: 2, firstSync: true))) == "2 new weights sent.")
+        #expect(SyncMessages.outcome(.synced(SyncCounts(sent: 2, firstSync: true))) == "2 new weights sent.")
     }
 
     @Test func activityDaysUseSingularAndPluralCopy() {
-        #expect(SyncMessages.outcome(.synced(SyncCounts(daysSent: 1, daysCreated: 1, firstSync: false))) == "1 day of activity sent.")
-        #expect(SyncMessages.outcome(.synced(SyncCounts(daysSent: 3, daysCreated: 3, firstSync: false))) == "3 days of activity sent.")
+        #expect(SyncMessages.outcome(.synced(SyncCounts(daysSent: 1, firstSync: false))) == "1 day of activity sent.")
+        #expect(SyncMessages.outcome(.synced(SyncCounts(daysSent: 3, firstSync: false))) == "3 days of activity sent.")
     }
 
     @Test func weightsAndActivityDaysCombineCleanly() {
         #expect(
-            SyncMessages.outcome(.synced(SyncCounts(sent: 2, created: 2, daysSent: 1, daysCreated: 1, firstSync: true)))
+            SyncMessages.outcome(.synced(SyncCounts(sent: 2, daysSent: 1, firstSync: true)))
                 == "2 new weights and 1 day of activity sent."
         )
         #expect(
-            SyncMessages.outcome(.synced(SyncCounts(sent: 1, created: 1, daysSent: 2, daysCreated: 2, firstSync: false)))
+            SyncMessages.outcome(.synced(SyncCounts(sent: 1, daysSent: 2, firstSync: false)))
                 == "1 new weight and 2 days of activity sent."
         )
     }
 
     @Test func refusedWeightsAreCountedApart() {
         #expect(
-            SyncMessages.outcome(.synced(SyncCounts(sent: 3, created: 2, refused: 1, firstSync: false)))
+            SyncMessages.outcome(.synced(SyncCounts(sent: 3, refused: 1, firstSync: false)))
                 == "3 sent, 1 refused by Wellness."
         )
     }
 
     @Test func refusedDailyTotalsAreIncludedInTheRefusedCount() {
         #expect(
-            SyncMessages.outcome(.synced(SyncCounts(sent: 1, created: 1, daysSent: 2, daysCreated: 1, daysRefused: 1, firstSync: false)))
+            SyncMessages.outcome(.synced(SyncCounts(sent: 1, daysSent: 2, daysRefused: 1, firstSync: false)))
                 == "3 sent, 1 refused by Wellness."
         )
     }

@@ -4,6 +4,9 @@ import { Button, useDocumentInfo } from '@payloadcms/ui'
 import React, { useEffect, useState } from 'react'
 
 import type { Dinner, MealDayTemplate, User } from '@/payload-types'
+import { getJson, writeDoc } from './adminFetch'
+import { listNames, LoadError } from './LoadError'
+import { relationshipId } from './relationshipId'
 
 // "Duplicate to..." for day templates. Payload's built-in Duplicate saves an
 // EXACT copy, which the (member, dinner, withGate) uniqueness hook rejects
@@ -20,50 +23,58 @@ type Option = { id: number | string; label: string }
 type TemplateRow = NonNullable<MealDayTemplate['rows']>[number]
 type TemplateDoc = Pick<MealDayTemplate, 'member' | 'dinner' | 'withGate' | 'rows'>
 
-const get = async <T,>(path: string): Promise<T | null> => {
-  try {
-    const res = await fetch(path, { credentials: 'include' })
-    return res.ok ? ((await res.json()) as T) : null
-  } catch {
-    return null
-  }
-}
+type Target = { member: string; dinner: string; withGate: boolean }
 
 export const DuplicateTemplate: React.FC = () => {
   const { id } = useDocumentInfo()
 
   const [members, setMembers] = useState<Option[]>([])
   const [dinners, setDinners] = useState<Option[]>([])
-  const [member, setMember] = useState<string>('')
-  const [dinner, setDinner] = useState<string>('')
-  const [withGate, setWithGate] = useState(false)
+  // What the saved doc says, and what was picked here instead. Held apart, so
+  // another try after a failed load fills only what was not picked.
+  const [saved, setSaved] = useState<Target>({ member: '', dinner: '', withGate: false })
+  const [picked, setPicked] = useState<{ id?: number | string; target: Partial<Target> }>({
+    target: {},
+  })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [failedLoads, setFailedLoads] = useState<string[]>([])
+  const [attempt, setAttempt] = useState(0)
+
+  const { member, dinner, withGate } = { ...saved, ...(picked.id === id ? picked.target : {}) }
+  const pick = (target: Partial<Target>) =>
+    setPicked((prev) => ({ id, target: prev.id === id ? { ...prev.target, ...target } : target }))
 
   useEffect(() => {
     if (!id) return
     let cancelled = false
     void Promise.all([
-      get<{ docs: User[] }>('/api/users?limit=10&depth=0'),
-      get<{ docs: Dinner[] }>('/api/dinners?limit=200&depth=0&sort=name'),
-      get<TemplateDoc>(`/api/meal-day-templates/${id}?depth=0`),
+      getJson<{ docs: User[] }>('/api/users?limit=10&depth=0'),
+      getJson<{ docs: Dinner[] }>('/api/dinners?limit=200&depth=0&sort=name'),
+      getJson<TemplateDoc>(`/api/meal-day-templates/${id}?depth=0`),
     ]).then(([users, dinnerDocs, doc]) => {
       if (cancelled) return
-      setMembers((users?.docs ?? []).map((u) => ({ id: u.id, label: u.name })))
-      setDinners((dinnerDocs?.docs ?? []).map((d) => ({ id: d.id, label: d.name })))
+      setFailedLoads([
+        ...(users.ok ? [] : ['the members']),
+        ...(dinnerDocs.ok ? [] : ['the dinners']),
+        ...(doc.ok ? [] : ['this template']),
+      ])
+      if (users.ok) setMembers(users.data.docs.map((u) => ({ id: u.id, label: u.name })))
+      if (dinnerDocs.ok) setDinners(dinnerDocs.data.docs.map((d) => ({ id: d.id, label: d.name })))
+      if (!doc.ok) return
       // Prefill from the saved doc: duplicating usually means "same day,
       // other member" or "same member, other dinner", so starting from the
       // current keys leaves one change to make. depth=0 delivers plain ids.
-      const memberId = doc?.member
-      const dinnerId = doc?.dinner
-      if (memberId != null) setMember(String(typeof memberId === 'object' ? memberId.id : memberId))
-      if (dinnerId != null) setDinner(String(typeof dinnerId === 'object' ? dinnerId.id : dinnerId))
-      setWithGate(Boolean(doc?.withGate))
+      setSaved({
+        member: relationshipId(doc.data.member) ?? '',
+        dinner: relationshipId(doc.data.dinner) ?? '',
+        withGate: Boolean(doc.data.withGate),
+      })
     })
     return () => {
       cancelled = true
     }
-  }, [id])
+  }, [id, attempt])
 
   // Duplicate only exists for a SAVED doc: an unsaved one has no rows to copy.
   if (!id) return null
@@ -74,35 +85,25 @@ export const DuplicateTemplate: React.FC = () => {
     try {
       // Rows come from the SAVED doc, deliberately: unsaved row edits belong
       // to this doc's editing session, not to the copy.
-      const sourceRes = await fetch(`/api/meal-day-templates/${id}?depth=0`, {
-        credentials: 'include',
-      })
-      if (!sourceRes.ok) throw new Error('could not load this template')
-      const source = (await sourceRes.json()) as TemplateDoc
-      const res = await fetch('/api/meal-day-templates', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const source = await getJson<TemplateDoc>(`/api/meal-day-templates/${id}?depth=0`)
+      if (!source.ok) throw new Error('Could not load this template.')
+      const copy = await writeDoc<Pick<MealDayTemplate, 'id'>>(
+        'POST',
+        '/api/meal-day-templates',
+        {
           member: Number(member),
           dinner: Number(dinner),
           withGate,
           // The whole row travels (minus its array id), so a field added to
           // rows later is copied by default instead of silently dropped.
-          rows: (source.rows ?? []).map(({ id: _rowId, ...row }: TemplateRow) => ({
+          rows: (source.data.rows ?? []).map(({ id: _rowId, ...row }: TemplateRow) => ({
             ...row,
             food: typeof row.food === 'object' ? row.food.id : row.food,
           })),
-        }),
-      })
-      const body = (await res.json()) as {
-        doc?: { id: number | string }
-        errors?: { message?: string }[]
-      }
-      if (!res.ok || !body.doc) {
-        throw new Error(body.errors?.[0]?.message ?? 'could not duplicate the template')
-      }
-      window.location.assign(`/admin/collections/meal-day-templates/${body.doc.id}`)
+        },
+        'Could not duplicate the template.',
+      )
+      window.location.assign(`/admin/collections/meal-day-templates/${copy.id}`)
     } catch (e) {
       setError((e as Error).message)
       setBusy(false)
@@ -116,10 +117,20 @@ export const DuplicateTemplate: React.FC = () => {
         Copies the saved rows to a new (member, dinner, gate) combination. At least one of the
         three has to differ, since only one template may exist per combination.
       </div>
+      {failedLoads.length > 0 ? (
+        <LoadError
+          testId="duplicate-load-error"
+          message={`Could not load ${listNames(failedLoads)}.`}
+          onRetry={() => {
+            setFailedLoads([])
+            setAttempt((n) => n + 1)
+          }}
+        />
+      ) : null}
       <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
         <select
           value={member}
-          onChange={(e) => setMember(e.target.value)}
+          onChange={(e) => pick({ member: e.target.value })}
           aria-label="Duplicate for member"
           data-testid="duplicate-member"
         >
@@ -131,7 +142,7 @@ export const DuplicateTemplate: React.FC = () => {
         </select>
         <select
           value={dinner}
-          onChange={(e) => setDinner(e.target.value)}
+          onChange={(e) => pick({ dinner: e.target.value })}
           aria-label="Duplicate for dinner"
           data-testid="duplicate-dinner"
         >
@@ -145,7 +156,7 @@ export const DuplicateTemplate: React.FC = () => {
           <input
             type="checkbox"
             checked={withGate}
-            onChange={(e) => setWithGate(e.target.checked)}
+            onChange={(e) => pick({ withGate: e.target.checked })}
             data-testid="duplicate-with-gate"
           />
           with gate

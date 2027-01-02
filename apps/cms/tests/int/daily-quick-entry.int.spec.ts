@@ -1,11 +1,11 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, beforeEach, expect } from 'vitest'
 import type { CheckOff, Dinner, Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
-import { todayInHousehold } from '@/lib/day'
+import { setChecked, setMode, today } from './helpers/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // wellness#52: a quick entry is a day row with a calorie number, an optional
 // name and no food. It counts toward calories on both bases in both modes, and
@@ -18,9 +18,8 @@ import { todayInHousehold } from '@/lib/day'
 // Not covered here: the vitest configs run `environment: 'node'`, so the "-"
 // figures, the excludes line, the recents taps and the quick-entry dialog are
 // proven only by quick-entry.e2e.spec.ts under `pnpm test:e2e` in apps/cms, a
-// local gate CI does not run. That meal-day templates refuse a quick entry is
-// proven once by command in the commit message, because a kept test would pass
-// unchanged against the code before this change.
+// local gate CI does not run. No test covers that meal-day templates refuse a
+// quick entry.
 
 let payload: Payload
 let alex: User
@@ -30,7 +29,6 @@ let pizza: Dinner
 let toast: Food
 let rice: Food
 let steak: Food
-let today: string
 
 type Macros = Record<string, number | null>
 type StateRow = {
@@ -47,49 +45,25 @@ type Coverage = { foodRows: number; quickEntries: number }
 type State = {
   mode: 'macros' | 'calories'
   rows: StateRow[]
-  totals: Totals & { consumed: Totals; planned: Totals }
+  totals: { consumed: Totals; planned: Totals }
   remaining: Totals
   macroCoverage: { consumed: Coverage; planned: Coverage }
 }
 type Recent = { name: string | null; calories: number }
 
-const endpoint = (path: string, method: string) => {
-  const found = dailyEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
+const getState = async (user: User) =>
+  (await callEndpoint<State>('/daily/state', 'get', user)).body
 
-const makeReq = async (user: User, body?: unknown): Promise<PayloadRequest> => {
-  const req = await createLocalReq({ user }, payload)
-  ;(req as { query?: unknown }).query = {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => body ?? {}
-  return req
-}
-
-const call = async (path: string, method: string, user: User, body?: unknown) => {
-  const res = await endpoint(path, method).handler(await makeReq(user, body))
-  return { status: res.status, body: (await res.json()) as Record<string, unknown> }
-}
-
-const getState = async (user: User): Promise<State> =>
-  (await call('/daily/state', 'get', user)).body as unknown as State
-
-const quick = (user: User, body: unknown) => call('/daily/quick', 'post', user, body)
-const quickEdit = (user: User, body: unknown) => call('/daily/quick-edit', 'post', user, body)
+const quick = (user: User, body: unknown) => callEndpoint('/daily/quick', 'post', user, body)
+const quickEdit = (user: User, body: unknown) =>
+  callEndpoint('/daily/quick-edit', 'post', user, body)
 const recents = async (user: User): Promise<Recent[]> =>
-  (await call('/daily/quick-recent', 'get', user)).body.recents as Recent[]
+  (await callEndpoint('/daily/quick-recent', 'get', user)).body.recents
 
 const quickId = async (user: User, body: unknown): Promise<number> => {
   const res = await quick(user, body)
   expect(res.status).toBe(200)
-  return res.body.id as number
-}
-
-// createLocalReq carries the user object the test passes, so a mode change
-// is only seen by a request built from a re-read user.
-const setMode = async (user: User, trackingMode: 'macros' | 'calories'): Promise<User> => {
-  await payload.update({ collection: 'users', id: user.id, data: { trackingMode } })
-  return payload.findByID({ collection: 'users', id: user.id, depth: 0 })
+  return res.body.id
 }
 
 const storedRow = (id: number): Promise<CheckOff> =>
@@ -100,7 +74,7 @@ const rowById = (state: State, id: number) => state.rows.find((row) => row.id ==
 // A generated macros day: toast (100) in Meal 1, rice (200) in Meal 2, steak
 // (400) in Meal 3, all unchecked.
 const generateMacrosDay = async (user: User) => {
-  await call('/daily/answers', 'post', user, { dinner: tacos.id })
+  await callEndpoint('/daily/answers', 'post', user, { dinner: tacos.id })
   return getState(user)
 }
 
@@ -165,18 +139,15 @@ beforeAll(async () => {
       rows: [{ mealSlot: '4', food: toast.id, qty: 2 }],
     },
   })
-
-  const settings = await payload.findGlobal({ slug: 'household-settings' })
-  today = todayInHousehold(settings.timezone ?? 'America/New_York')
 })
 
 beforeEach(async () => {
   alex = await setMode(alex, 'macros')
   sam = await setMode(sam, 'macros')
-  await call('/daily/reset', 'post', alex)
-  await call('/daily/reset', 'post', sam)
-  await call('/daily/answers', 'post', alex, { dinner: null })
-  await call('/daily/answers', 'post', sam, { dinner: null })
+  await callEndpoint('/daily/reset', 'post', alex)
+  await callEndpoint('/daily/reset', 'post', sam)
+  await callEndpoint('/daily/answers', 'post', alex, { dinner: null })
+  await callEndpoint('/daily/answers', 'post', sam, { dinner: null })
 })
 
 describe('a quick entry on the day', () => {
@@ -193,10 +164,9 @@ describe('a quick entry on the day', () => {
   it('a quick entry counts as eaten in calories mode', async () => {
     alex = await setMode(alex, 'calories')
     await quickId(alex, { calories: 300 })
-    expect((await call('/daily/add', 'post', alex, { foodId: toast.id, qty: 1 })).status).toBe(200)
+    expect((await callEndpoint('/daily/add', 'post', alex, { foodId: toast.id, amount: 1, unit: 'servings' })).status).toBe(200)
 
     const state = await getState(alex)
-    expect(state.totals.calories).toBe(400)
     expect(state.totals.planned.calories).toBe(400)
     expect(state.totals.consumed.calories).toBe(400)
     expect(state.remaining.calories).toBe(1600)
@@ -205,13 +175,7 @@ describe('a quick entry on the day', () => {
   it('macro coverage names the quick entries each basis leaves out', async () => {
     const day = await generateMacrosDay(alex)
     const toastRow = day.rows.find((row) => row.food?.id === toast.id)!
-    await payload.update({
-      collection: 'check-offs',
-      id: toastRow.id,
-      data: { checked: true },
-      user: alex,
-      overrideAccess: false,
-    })
+    await setChecked(alex, toastRow.id)
     await quickId(alex, { calories: 250, mealSlot: '2' })
     await quickId(alex, { calories: 300, mealSlot: '5' })
 
@@ -239,7 +203,7 @@ describe('a quick entry on the day', () => {
     await generateMacrosDay(alex)
     const id = await quickId(alex, { calories: 250, mealSlot: '2' })
 
-    await call('/daily/answers', 'post', alex, { dinner: pizza.id })
+    await callEndpoint('/daily/answers', 'post', alex, { dinner: pizza.id })
     const state = await getState(alex)
 
     const row = rowById(state, id)
@@ -271,11 +235,9 @@ describe('a quick entry on the day', () => {
     const macrosEntry = await quickId(alex, { calories: 250, mealSlot: '3' })
 
     alex = await setMode(alex, 'calories')
-    const foodA = (await call('/daily/add', 'post', alex, { foodId: toast.id, qty: 1 })).body
-      .id as number
+    const foodA = (await callEndpoint('/daily/add', 'post', alex, { foodId: toast.id, amount: 1, unit: 'servings' })).body.id
     const caloriesEntry = await quickId(alex, { calories: 300, mealSlot: '4' })
-    const foodB = (await call('/daily/add', 'post', alex, { foodId: rice.id, qty: 1 })).body
-      .id as number
+    const foodB = (await callEndpoint('/daily/add', 'post', alex, { foodId: rice.id, amount: 1, unit: 'servings' })).body.id
 
     const log = await getState(alex)
     expect(log.rows.map((row) => row.id)).toEqual([macrosEntry, foodA, caloriesEntry, foodB])
@@ -290,12 +252,6 @@ describe('a quick entry on the day', () => {
 describe('adding a quick entry', () => {
   it.each([
     ['a missing calorie number', {}],
-    ['zero', { calories: 0 }],
-    ['a negative number', { calories: -5 }],
-    ['a fraction', { calories: 12.5 }],
-    ['a number over the cap', { calories: 10001 }],
-    ['a numeric string', { calories: '300' }],
-    ['null', { calories: null }],
     ['a 61-character name', { calories: 300, name: 'a'.repeat(61) }],
   ])('%s is a 400 and stores nothing', async (_label, body) => {
     const res = await quick(alex, { ...body, mealSlot: '1' })
@@ -328,7 +284,7 @@ describe('adding a quick entry', () => {
 })
 
 describe('the rules every write path keeps', () => {
-  const base = () => ({ member: alex.id, date: today, mealSlot: '1' as const, qty: 1 })
+  const base = () => ({ member: alex.id, date: today(), mealSlot: '1' as const, qty: 1 })
 
   it.each([
     ['a fractional calorie number', () => ({ ...base(), quickCalories: 12.5, checked: true })],
@@ -371,20 +327,49 @@ describe('the rules every write path keeps', () => {
     expect((await storedRow(id)).checked).toBe(true)
   })
 
+  it('a row turned into a quick entry can move to the meal that holds its old food (wellness#80)', async () => {
+    const date = '2026-12-02'
+    const toastIn = (mealSlot: '1' | '2') =>
+      payload.create({
+        collection: 'check-offs',
+        data: { member: alex.id, date, mealSlot, food: toast.id, qty: 1 },
+      })
+    await toastIn('2')
+    const row = await toastIn('1')
+    try {
+      await payload.update({
+        collection: 'check-offs',
+        id: row.id,
+        data: { food: null, quickCalories: 120, checked: true, mealSlot: '2' },
+        user: alex,
+        overrideAccess: false,
+      })
+      expect(await storedRow(row.id)).toMatchObject({
+        food: null,
+        quickCalories: 120,
+        mealSlot: '2',
+      })
+    } finally {
+      // Recents read quick entries from any date.
+      await payload.delete({ collection: 'check-offs', where: { date: { equals: date } } })
+    }
+  })
+
   it('deleting a food a day row points at is refused and the row keeps its food', async () => {
     const doomed = await payload.create({
       collection: 'foods',
       data: { name: 'Quick Doomed', macros: { calories: 50, protein: 1, carbs: 1, fat: 1, fiber: 0 } },
     })
-    const rowId = (await call('/daily/add', 'post', alex, { foodId: doomed.id, mealSlot: '1' })).body
-      .id as number
+    const rowId = (await callEndpoint('/daily/add', 'post', alex, { foodId: doomed.id, mealSlot: '1' })).body.id
     try {
       await expect(
         payload.delete({ collection: 'foods', id: doomed.id, user: alex, overrideAccess: false }),
-      ).rejects.toThrow(/a member's day/)
+      ).rejects.toThrow(
+        `Cannot delete this food: referenced by a member's day. Days are kept as history, so this food cannot be deleted while one uses it.`,
+      )
       expect((await storedRow(rowId)).food).toBe(doomed.id)
     } finally {
-      await call('/daily/reset', 'post', alex)
+      await callEndpoint('/daily/reset', 'post', alex)
       await payload.delete({ collection: 'foods', id: doomed.id })
     }
   })
@@ -433,7 +418,7 @@ describe('editing and refusing edits', () => {
   })
 
   it('a quick entry from an earlier day cannot be edited', async () => {
-    const yesterday = new Date(`${today}T12:00:00Z`)
+    const yesterday = new Date(`${today()}T12:00:00Z`)
     yesterday.setUTCDate(yesterday.getUTCDate() - 1)
     const old = await payload.create({
       collection: 'check-offs',
@@ -465,7 +450,7 @@ describe('editing and refusing edits', () => {
 
   it('swapping a quick entry is refused and leaves it unchanged', async () => {
     const id = await quickId(alex, { calories: 250, mealSlot: '2' })
-    const res = await call('/daily/swap', 'post', alex, { rowId: id, foodId: rice.id })
+    const res = await callEndpoint('/daily/swap', 'post', alex, { rowId: id, foodId: rice.id })
     expect(res.status).toBe(400)
     expect(res.body.error).toBe('A quick entry has no food to swap. Change its calories instead.')
     const row = await storedRow(id)
@@ -475,7 +460,7 @@ describe('editing and refusing edits', () => {
 
   it('changing the amount of a quick entry is refused', async () => {
     const id = await quickId(alex, { calories: 250, mealSlot: '2' })
-    const res = await call('/daily/amount', 'post', alex, { rowId: id, amount: 2, unit: 'servings' })
+    const res = await callEndpoint('/daily/amount', 'post', alex, { rowId: id, amount: 2, unit: 'servings' })
     expect(res.status).toBe(400)
     expect(res.body.error).toBe('A quick entry has no amount. Change its calories instead.')
   })

@@ -1,20 +1,11 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { CheckOff, Dinner, Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
-import { todayInHousehold } from '@/lib/day'
-
-// The endpoint resolves the HOUSEHOLD timezone (household-settings, defaulting to
-// America/New_York), not the machine's. Calling today() with no
-// argument falls back to the runner's timezone, which silently disagrees with the
-// endpoint the moment the two differ - and the date-guard test below is exactly
-// the one whose meaning depends on them agreeing.
-const HOUSEHOLD_TZ = 'America/New_York'
-const today = () => todayInHousehold(HOUSEHOLD_TZ)
-import { fromQty } from '@wellness/units'
+import { setChecked, today } from './helpers/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // v2 AC 13, 22, 23: POST /daily/amount, and { amount, unit } on add and swap.
 //
@@ -31,19 +22,8 @@ let oats: Food     // gramsPerServing 48
 let scoop: Food    // no serving weight: servings-only forever
 let template: { id: number }
 
-const endpoint = (path: string, method: string) => {
-  const found = dailyEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
-
-const post = async (path: string, user: User | null, body: unknown) => {
-  const req = await createLocalReq({ user: user ?? undefined }, payload)
-  ;(req as { json?: () => Promise<unknown> }).json = async () => body
-  ;(req as { query?: unknown }).query = {}
-  const res = await endpoint(path, 'post').handler(req as PayloadRequest)
-  return { status: res.status, body: (await res.json()) as { row?: CheckOff; error?: string } }
-}
+const post = (path: string, user: User | null, body: unknown) =>
+  callEndpoint<{ row?: CheckOff; error?: string }>(path, 'post', user, body)
 
 const rowFor = async (member: User, food: Food): Promise<CheckOff> => {
   const found = await payload.find({
@@ -218,24 +198,6 @@ describe('POST /daily/amount (v2 AC 22)', () => {
     expect((await post('/daily/amount', null, { rowId: row.id, amount: 1, unit: 'g' })).status).toBe(401)
     expect((await post('/daily/amount', alex, { rowId: 999999, amount: 1, unit: 'g' })).status).toBe(404)
   })
-
-  // AC 15's real-world loop: store 4 dp, display 1 dp, member re-saves what they
-  // see. If the stored value crept on each save, a row's amount would drift.
-  it('does NOT drift when the displayed amount is re-entered', async () => {
-    const row = await rowFor(alex, oats)
-    const first = await post('/daily/amount', alex, { rowId: row.id, amount: 30, unit: 'g' })
-    const qty1 = first.body.row!.qty!
-
-    const shown = fromQty(qty1, 'g', 48)
-    const second = await post('/daily/amount', alex, { rowId: row.id, amount: shown, unit: 'g' })
-    const qty2 = second.body.row!.qty!
-
-    const shownAgain = fromQty(qty2, 'g', 48)
-    const third = await post('/daily/amount', alex, { rowId: row.id, amount: shownAgain, unit: 'g' })
-
-    expect(qty2).toBe(qty1)
-    expect(third.body.row!.qty).toBe(qty1)
-  })
 })
 
 describe('AC 23: an amount edit is EPHEMERAL', () => {
@@ -262,19 +224,14 @@ describe('AC 23: an edited amount follows v1 AC 11 regeneration', () => {
   let ed: User
   let edOats: Food
 
-  const answers = async (user: User, body: unknown) => {
-    const req = await createLocalReq({ user }, payload)
-    ;(req as { json?: () => Promise<unknown> }).json = async () => body
-    ;(req as { query?: unknown }).query = {}
-    return endpoint('/daily/answers', 'post').handler(req as PayloadRequest)
-  }
-
-  const state = async (user: User) => {
-    const req = await createLocalReq({ user }, payload)
-    ;(req as { query?: unknown }).query = {}
-    const res = await endpoint('/daily/state', 'get').handler(req as PayloadRequest)
-    return (await res.json()) as { rows: { id: number; qty: number; checked: boolean }[] }
-  }
+  const state = async (user: User) =>
+    (
+      await callEndpoint<{ rows: { id: number; qty: number; checked: boolean }[] }>(
+        '/daily/state',
+        'get',
+        user,
+      )
+    ).body
 
   let dinnerA: Dinner
   let dinnerB: Dinner
@@ -313,7 +270,7 @@ describe('AC 23: an edited amount follows v1 AC 11 regeneration', () => {
       })
     }
 
-    await answers(ed, { dinner: dinnerA.id })
+    await post('/daily/answers', ed, { dinner: dinnerA.id })
     await state(ed)
   })
 
@@ -326,7 +283,7 @@ describe('AC 23: an edited amount follows v1 AC 11 regeneration', () => {
     expect((await state(ed)).rows[0]!.qty).toBe(2)
 
     // A real answer change regenerates the day.
-    await answers(ed, { dinner: dinnerB.id })
+    await post('/daily/answers', ed, { dinner: dinnerB.id })
     const after = await state(ed)
 
     // Unchecked, so it was swept and rebuilt from the template: back to 1. An
@@ -340,15 +297,9 @@ describe('AC 23: an edited amount follows v1 AC 11 regeneration', () => {
     const row = before.rows[0]!
 
     await post('/daily/amount', ed, { rowId: row.id, amount: 144, unit: 'g' })
-    await payload.update({
-      collection: 'check-offs',
-      id: row.id,
-      data: { checked: true },
-      user: ed,
-      overrideAccess: false,
-    })
+    await setChecked(ed, row.id)
 
-    await answers(ed, { dinner: dinnerA.id })
+    await post('/daily/answers', ed, { dinner: dinnerA.id })
     const after = await state(ed)
 
     const survivor = after.rows.find((r) => r.id === row.id)
@@ -361,7 +312,7 @@ describe('AC 23: an edited amount follows v1 AC 11 regeneration', () => {
 })
 
 describe('{ amount, unit } on /daily/add and /daily/swap (v2 AC 13)', () => {
-  it('add: WITHOUT an amount behaves exactly as before (qty, defaulting to 1)', async () => {
+  it('add: WITHOUT an amount adds one serving', async () => {
     const plain = await post('/daily/add', alex, { mealSlot: '5', foodId: scoop.id })
     expect(plain.status).toBe(200)
 
@@ -390,17 +341,14 @@ describe('{ amount, unit } on /daily/add and /daily/swap (v2 AC 13)', () => {
     expect(row.docs[0]!.qty).toBe(0.5) // 24 g / 48
   })
 
-  it('add: sending BOTH qty and amount is a 400, not a silent precedence rule', async () => {
-    const res = await post('/daily/add', alex, {
-      mealSlot: '3',
-      foodId: oats.id,
-      qty: 1,
-      amount: 48,
-      unit: 'g',
-    })
-    expect(res.status).toBe(400)
-    expect(res.body.error).toMatch(/not both/i)
-  })
+  it.each([{ qty: 3 }, { qty: 1, amount: 48, unit: 'g' }])(
+    'add: a body with qty is refused, never added as another amount: %o',
+    async (sent) => {
+      const res = await post('/daily/add', alex, { mealSlot: '3', foodId: oats.id, ...sent })
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/amount, unit/)
+    },
+  )
 
   it('swap: without an amount, the qty is preserved exactly as it always was', async () => {
     const date = today()

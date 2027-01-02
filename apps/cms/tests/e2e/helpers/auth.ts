@@ -1,20 +1,20 @@
 import { execSync } from 'child_process'
 import type { BrowserContext, CDPSession, Page } from '@playwright/test'
+import pg from 'pg'
 
-import { E2E_DATABASE_URL } from '../../../playwright.config'
+import { generateEnrollmentToken, TOKEN_TTL_MS } from '../../../src/lib/auth/enrollment'
 import { gotoHydrated } from './page'
-import { SITE_URL } from './urls'
-
-// The auth harness every signed-in spec shares. Extracted verbatim from the 7
-// spec files that each carried a copy; see docs/plans/e2e-order-independence/.
+import { E2E_DATABASE_URL, SITE_URL } from './urls'
 
 /**
- * The ONE privileged seam in `helpers/`, and it is pre-existing rather than
- * introduced by this harness: no HTTP route mints an enrollment link (the auth
- * endpoints are enroll/options, enroll/verify, login/options, login/verify,
- * add/options, add/verify and logout), so a passkey cannot be bootstrapped over
- * HTTP at all. `pnpm enroll` boots Payload and performs an unscoped Local API
- * write. Nothing else here leaves the browser.
+ * An enrollment link from the real operator command, which boots Payload.
+ * `passkey.e2e.spec.ts` uses it, so the command stays covered. `signIn` uses
+ * `quickEnrollmentLink`.
+ *
+ * Issuing a link is the ONE privileged seam in `helpers/`: no HTTP route mints
+ * one (the auth endpoints are enroll/options, enroll/verify, login/options,
+ * login/verify, add/options, add/verify and logout), so a passkey cannot be
+ * bootstrapped over HTTP at all. Nothing else here leaves the browser.
  */
 export const issueEnrollmentLink = (email: string): string => {
   // process.cwd() is the config directory (apps/cms); ESM tests have no
@@ -34,14 +34,34 @@ export const issueEnrollmentLink = (email: string): string => {
     },
     encoding: 'utf8',
   })
-  // Built with `new RegExp` rather than written as a literal because the origin
-  // is now a value, not a constant. The interpolation is escaped so the dots and
-  // the slashes of the URL match themselves instead of acting as metacharacters.
+  // Escaped, so the dots of the origin match themselves.
   const link = out.match(
     new RegExp(`${SITE_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/enroll#[\\w-]+`),
   )?.[0]
   if (!link) throw new Error(`no enrollment link in output:\n${out}`)
   return link
+}
+
+/**
+ * The same link without the 2 to 5 seconds `pnpm enroll` takes to boot Payload
+ * (wellness#187): a full run signs in about 75 times. It writes the two columns
+ * `issue-enrollment.ts` writes, in the e2e database only, and throws when no
+ * account has that email.
+ */
+const quickEnrollmentLink = async (email: string): Promise<string> => {
+  const { token, tokenHash } = generateEnrollmentToken()
+  const client = new pg.Client({ connectionString: E2E_DATABASE_URL })
+  await client.connect()
+  try {
+    const { rowCount } = await client.query(
+      'UPDATE users SET enrollment_token_hash = $1, enrollment_token_expires_at = $2 WHERE email = $3',
+      [tokenHash, new Date(Date.now() + TOKEN_TTL_MS), email],
+    )
+    if (rowCount !== 1) throw new Error(`no user with email ${email} in the e2e database`)
+  } finally {
+    await client.end()
+  }
+  return `${SITE_URL}/enroll#${token}`
 }
 
 export const AUTHENTICATOR_OPTIONS = {
@@ -57,9 +77,7 @@ export const AUTHENTICATOR_OPTIONS = {
  * Attaches Chrome's CDP WebAuthn virtual authenticator to the page.
  *
  * Returns `{client, authenticatorId}` because `passkey.e2e.spec.ts` swaps
- * authenticators mid-test and needs both handles. The three call sites that
- * previously declared this `Promise<void>` simply ignore the return; the
- * observable behavior is identical either way.
+ * authenticators mid-test and needs both handles.
  */
 export const addVirtualAuthenticator = async (
   page: Page,
@@ -81,7 +99,7 @@ export const addVirtualAuthenticator = async (
  */
 export const signIn = async (page: Page, email: string): Promise<void> => {
   await addVirtualAuthenticator(page)
-  await gotoHydrated(page, issueEnrollmentLink(email))
+  await gotoHydrated(page, await quickEnrollmentLink(email))
   await page.getByRole('button', { name: 'Create passkey' }).click()
   await page.waitForURL(`${SITE_URL}/`)
 }

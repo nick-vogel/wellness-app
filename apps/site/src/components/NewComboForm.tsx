@@ -1,6 +1,7 @@
 import { useState } from 'react'
 
-import { PUBLIC_API_BASE } from '@/lib/api'
+import { ErrorLine } from '@/components/ErrorLine'
+import { api, expectPayloadOk } from '@/lib/api'
 
 // Create a combo without leaving the day view (Asana 1216544494416696). The
 // smallest honest version: a name plus (food, qty-in-servings) component rows.
@@ -47,9 +48,8 @@ export function NewComboForm({
     setSaving(true)
     setError(null)
     try {
-      const res = await fetch(`${PUBLIC_API_BASE}/foods`, {
+      const res = await api('/foods?depth=0', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: name.trim(),
@@ -60,10 +60,7 @@ export function NewComboForm({
           })),
         }),
       })
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { errors?: { message?: string }[] }
-        throw new Error(data.errors?.[0]?.message ?? 'could not save the combo')
-      }
+      await expectPayloadOk(res, 'could not save the combo')
       const { doc } = (await res.json()) as { doc: { id: number } }
       onSaved(doc.id)
     } catch (e) {
@@ -154,7 +151,11 @@ export function NewComboForm({
           </p>
         ) : null}
 
-        {error ? <p className="mt-2 text-sm text-red-700">{error}</p> : null}
+        {error ? (
+          <div className="mt-2">
+            <ErrorLine message={error} />
+          </div>
+        ) : null}
 
         <div className="mt-4 flex gap-2">
           <button

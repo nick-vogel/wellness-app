@@ -10,6 +10,7 @@ import * as migration_20261224_014301_quick_entries from './20261224_014301_quic
 import * as migration_20261224_150617_weight_tracker from './20261224_150617_weight_tracker';
 import * as migration_20261224_192610_health_sync from './20261224_192610_health_sync';
 import * as migration_20261224_203925_daily_health_totals from './20261224_203925_daily_health_totals';
+import * as migration_20270101_215814_clear_hidden_ingredients from './20270101_215814_clear_hidden_ingredients';
 
 export const migrations = [
   {
@@ -70,6 +71,11 @@ export const migrations = [
   {
     up: migration_20261224_203925_daily_health_totals.up,
     down: migration_20261224_203925_daily_health_totals.down,
-    name: '20261224_203925_daily_health_totals'
+    name: '20261224_203925_daily_health_totals',
+  },
+  {
+    up: migration_20270101_215814_clear_hidden_ingredients.up,
+    down: migration_20270101_215814_clear_hidden_ingredients.down,
+    name: '20270101_215814_clear_hidden_ingredients'
   },
 ];

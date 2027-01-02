@@ -5,7 +5,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import { findUserByEnrollmentToken, generateEnrollmentToken } from '@/lib/auth/enrollment'
 import { createSessionCookie } from '@/lib/auth/sessions'
 import type { User } from '@/payload-types'
-import { cookiePair, graphqlCall, restCall } from './helpers/rest'
+import { cookiePair, graphqlCall, restCall, signedInUser } from './helpers/rest'
 
 // A member's sign-in credentials (passkeys, enrollment link) are theirs: the
 // admin role edits the other member's targets but cannot add, change or
@@ -22,8 +22,8 @@ let memberCookie: string
 const OWN_CREDENTIAL = 'credential-access-member-own'
 const HOUR_MS = 3_600_000
 
-const reread = async (id: number) =>
-  (await payload.findByID({ collection: 'users', id, showHiddenFields: true })) as User
+const reread = (id: number) =>
+  payload.findByID({ collection: 'users', id, showHiddenFields: true })
 
 const credentialIds = (user: User) => (user.passkeys ?? []).map((p) => p.credentialId)
 
@@ -31,19 +31,19 @@ const expiresInAnHour = () => new Date(Date.now() + HOUR_MS).toISOString()
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
-  admin = (await payload.create({
-    collection: 'users',
-    data: { name: 'Access Admin', email: 'credential-access-admin@example.com', role: 'admin' },
-  })) as User
-  member = (await payload.create({
+  ;({ user: admin, cookie: adminCookie } = await signedInUser(payload, {
+    name: 'Access Admin',
+    email: 'credential-access-admin@example.com',
+    role: 'admin',
+  }))
+  member = await payload.create({
     collection: 'users',
     data: {
       name: 'Access Member',
       email: 'credential-access-member@example.com',
       passkeys: [{ credentialId: OWN_CREDENTIAL, publicKey: 'AQIDBA', counter: 0 }],
     },
-  })) as User
-  adminCookie = cookiePair(await createSessionCookie(payload, admin))
+  })
   memberCookie = cookiePair(await createSessionCookie(payload, await reread(member.id)))
 })
 

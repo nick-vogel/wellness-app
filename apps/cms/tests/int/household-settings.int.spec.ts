@@ -17,12 +17,16 @@ describe('household-settings global', () => {
   })
 
   it('defaults the timezone to America/New_York', async () => {
+    // An earlier spec file may have stored a row, and the default only fills in without one.
+    await (payload.db as unknown as { pool: { query: (sql: string) => Promise<unknown> } }).pool.query(
+      'DELETE FROM household_settings',
+    )
     const settings = await payload.findGlobal({
       slug: 'household-settings',
       user: member,
       overrideAccess: false,
     })
-    expect(settings.timezone ?? 'America/New_York').toBe('America/New_York')
+    expect(settings.timezone).toBe('America/New_York')
   })
 
   it('is editable by a signed-in member (the admin path)', async () => {

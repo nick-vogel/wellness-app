@@ -4,12 +4,6 @@ import { SITE_URL } from './helpers/urls'
 
 // The installed-app icon (Asana: "Wellness - logo doesn't show for PWA").
 //
-// WHAT WENT WRONG, because the fix looks like boilerplate and is not. The site
-// had `favicon.svg` and `favicon.ico` and nothing else: no manifest, and no
-// apple-touch-icon. iOS reads NEITHER of those for a home-screen icon and never
-// reads the manifest at all, so "Add to Home Screen" fell back to screenshotting
-// the page. The app was on the phone with no logo on it.
-//
 // These run on /login: the tags live on the root route, and the sign-in screen
 // is public, so this needs no passkey ceremony.
 //
@@ -22,15 +16,11 @@ import { SITE_URL } from './helpers/urls'
 test('the installed-app icons are declared and actually served', async ({ page }) => {
   await page.goto(`${SITE_URL}/login`)
 
-  // --- iOS. The one that was missing. ---
+  // --- iOS. ---
   const appleIcon = page.locator('link[rel="apple-touch-icon"]')
   await expect(appleIcon).toHaveCount(1)
-  const appleHref = await appleIcon.getAttribute('href')
-  expect(appleHref).toBe('/apple-touch-icon.png')
-
-  // A .svg here would pass a "the tag exists" check and still show nothing on
-  // the phone: iOS ignores SVG for this rel. Assert the format, not the presence.
-  expect(appleHref).toMatch(/\.png$/)
+  // iOS ignores an SVG for this rel, so the file has to be the PNG.
+  await expect(appleIcon).toHaveAttribute('href', '/apple-touch-icon.png')
 
   // --- Android / Chrome. ---
   await expect(page.locator('link[rel="manifest"]')).toHaveCount(1)

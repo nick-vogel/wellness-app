@@ -1,5 +1,6 @@
 // Shared workout-view helpers: the AC 17 last-session lookup and the
-// depth-1 session-log shape, used by /workouts and /workouts/$sessionId.
+// depth-1 session-log shape, used by the day page, /workouts and
+// /workouts/$sessionId.
 import type { SessionLog } from '@wellness/types'
 
 import { api } from '@/lib/api'
@@ -25,6 +26,33 @@ export type LoggedSession = Omit<
     durationSeconds?: number | null
   }[]
 }
+
+/** A logged session as the day page, the workouts list and the history lines get it. */
+export type SessionSummary = Omit<LoggedSession, 'member'>
+
+/**
+ * A member's newest sessions, without the member: at depth 1 that is their whole
+ * record, with its sign-in sessions and passkeys. The related records come with
+ * their id and name, which is all that is read from them.
+ */
+export const newestSessionsPath = (
+  memberId: number,
+  limit: number,
+  where: Record<string, string> = {},
+): string =>
+  `/session-logs?${new URLSearchParams({
+    limit: String(limit),
+    depth: '1',
+    sort: '-date,-createdAt',
+    // Keeps the limit, and leaves out the count of all sessions, which nothing reads.
+    pagination: 'false',
+    'select[member]': 'false',
+    'populate[week-programs][name]': 'true',
+    'populate[workout-day-templates][name]': 'true',
+    'populate[exercises][name]': 'true',
+    'where[member][equals]': String(memberId),
+    ...where,
+  })}`
 
 // h/m/s form fields <-> canonical seconds (durationSeconds in the API).
 export type DurationParts = { h: string; m: string; s: string }
@@ -55,7 +83,7 @@ export const formatDuration = (total: number): string => {
 
 // Display title: a program session is its day template; an ad-hoc cardio
 // session is its (first) exercise.
-export const sessionTitle = (session: LoggedSession): string => {
+export const sessionTitle = (session: SessionSummary): string => {
   const dayName =
     session.programDay != null && typeof session.programDay === 'object'
       ? session.programDay.name
@@ -81,8 +109,33 @@ export const nameOf = (
   fallback: string,
 ): string => (value != null && typeof value === 'object' && value.name) || fallback
 
+/** The program, or for a session with none, its first exercise's distance and time. */
+export const sessionDetail = (session: SessionSummary): string => {
+  const first = session.entries?.[0]
+  return nameOf(session.program, '') || (first ? (cardioSummary(first) ?? '') : '')
+}
+
 export const memberIdOf = (value: number | { id: number }): number =>
   typeof value === 'object' ? value.id : value
+
+export type SetInput = { reps: string; weight: string }
+
+/**
+ * Why these sets can't be saved, or null. A half-filled set is a mistake, not an
+ * intent, so it blocks the save instead of being dropped. A blank set is fine:
+ * `filledSets` leaves it out.
+ */
+export const halfFilledSetError = (exerciseName: string, sets: SetInput[]): string | null => {
+  const half = sets.findIndex((set) => (set.reps === '') !== (set.weight === ''))
+  return half === -1
+    ? null
+    : `${exerciseName} set ${half + 1} needs both reps and weight (or clear both to drop it).`
+}
+
+export const filledSets = (sets: SetInput[]): { reps: number; weight: number }[] =>
+  sets
+    .filter((set) => set.reps !== '' && set.weight !== '')
+    .map((set) => ({ reps: Number(set.reps), weight: Number(set.weight) }))
 
 export type LastSession = {
   date: string
@@ -100,17 +153,11 @@ export async function lastSessionFor(
   exerciseId: number,
   excludeLogId?: number,
 ): Promise<LastSession | null> {
-  const params = new URLSearchParams({
-    limit: '1',
-    depth: '1',
-    sort: '-date,-createdAt',
-  })
-  params.set('where[member][equals]', String(memberId))
-  params.set('where[entries.exercise][equals]', String(exerciseId))
-  if (excludeLogId !== undefined) params.set('where[id][not_equals]', String(excludeLogId))
-  const res = await api(`/session-logs?${params}`)
+  const where: Record<string, string> = { 'where[entries.exercise][equals]': String(exerciseId) }
+  if (excludeLogId !== undefined) where['where[id][not_equals]'] = String(excludeLogId)
+  const res = await api(newestSessionsPath(memberId, 1, where))
   if (!res.ok) throw new Error('history request failed')
-  const data = (await res.json()) as { docs: LoggedSession[] }
+  const data = (await res.json()) as { docs: SessionSummary[] }
   const doc = data.docs[0]
   if (!doc) return null
   const entry = (doc.entries ?? []).find((e) => {
@@ -127,13 +174,19 @@ export async function lastSessionFor(
   }
 }
 
-export const lastLine = (value: LastSession | null | 'error' | undefined): string => {
+/**
+ * An exercise's last-session lookup: undefined while it loads, null for no
+ * history, 'error' when it failed (which must not read as "No prior session").
+ */
+export type LastLookup = LastSession | null | 'error' | undefined
+
+export const lastLine = (value: LastLookup, today: string | null): string => {
   if (value === undefined) return 'Last: …'
   if (value === null) return 'No prior session.'
   if (value === 'error') return "Couldn't load history."
   const program = value.programName ? ` (${value.programName})` : ''
   const cardio = cardioSummary(value)
-  if (cardio) return `Last: ${humanDate(value.date)}${program} - ${cardio}`
+  if (cardio) return `Last: ${humanDate(value.date, today)}${program} - ${cardio}`
   const sets = value.sets.map((set) => `${set.reps}x${set.weight}`).join(', ')
-  return `Last: ${humanDate(value.date)}${program} - ${sets || 'no sets recorded'} lbs`
+  return `Last: ${humanDate(value.date, today)}${program} - ${sets || 'no sets recorded'} lbs`
 }

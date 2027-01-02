@@ -1,40 +1,31 @@
 import { describe, it, expect } from 'vitest'
 
-import { RUN_ID_VAR, RUN_OUTPUT_ROOT, resolveRunId, runDirName, runDirsToDelete } from '../e2e/helpers/run-output'
+import { RUN_ID_VAR, resolveRunId, runDirsToDelete } from '../e2e/helpers/run-output'
 
-// Guards the pure parts of the per-run artifact directory (#29).
-//
-// WHY THIS FILE EXISTS. Playwright CLEANS `outputDir` at the start of every run,
-// and every plain `pnpm test:e2e` used the same `test-results/`. So the ordinary
-// act of re-running a failing spec to look at it DELETES the trace of the run
-// that failed. That is not hypothetical: it happened here on 2026-09-11, to the
-// full-suite trace of the workout-admin failure this lane is investigating.
+// Playwright cleans `outputDir` at the start of every run, so a shared directory
+// loses the trace of the run that failed.
 
-describe('runDirName: two runs never share a directory', () => {
+describe('resolveRunId: two runs never share a directory', () => {
   const AT = new Date('2026-09-11T18:40:12.345Z')
 
-  it('puts the directory under the run output root', () => {
-    expect(runDirName(AT, 1234)).toContain(RUN_OUTPUT_ROOT)
-  })
-
   it('gives two runs in the same millisecond two directories, by pid', () => {
-    expect(runDirName(AT, 1234)).not.toBe(runDirName(AT, 1235))
+    expect(resolveRunId({}, AT, 1234)).not.toBe(resolveRunId({}, AT, 1235))
   })
 
   it('gives two runs from one process two directories, by time', () => {
-    expect(runDirName(AT, 1234)).not.toBe(runDirName(new Date('2026-09-11T18:40:13.000Z'), 1234))
+    expect(resolveRunId({}, AT, 1234)).not.toBe(resolveRunId({}, new Date('2026-09-11T18:40:13.000Z'), 1234))
   })
 
   // A directory listing has to read in run order, which is what makes the
   // newest-first pruning below correct.
   it('sorts by name in chronological order', () => {
-    const earlier = runDirName(AT, 1234)
-    const later = runDirName(new Date('2026-09-11T19:00:00.000Z'), 1234)
+    const earlier = resolveRunId({}, AT, 1234)
+    const later = resolveRunId({}, new Date('2026-09-11T19:00:00.000Z'), 1234)
     expect([earlier, later].sort()).toEqual([earlier, later])
   })
 
   it('contains no character that needs escaping in a path', () => {
-    expect(runDirName(AT, 1234).split('/').pop()).toMatch(/^[A-Za-z0-9._-]+$/)
+    expect(resolveRunId({}, AT, 1234)).toMatch(/^[A-Za-z0-9._-]+$/)
   })
 })
 
@@ -69,11 +60,8 @@ describe('runDirsToDelete: the artifacts must not grow without limit', () => {
 })
 
 describe('resolveRunId: one RUN is one directory, workers included', () => {
-  // THE DEFECT THIS ENCODES. Playwright re-imports the config file in each
-  // WORKER process, so a per-call timestamp and pid produced a SECOND directory
-  // partway through a run. Observed on 2026-09-11: run 3's two failures landed
-  // in two different run directories, minutes apart, with the main process's
-  // directory left empty. The id is computed once in the parent and inherited.
+  // Playwright re-imports the config in each worker, so an id computed per call
+  // would give one run two directories.
   const AT = new Date('2026-09-11T18:40:12.345Z')
 
   it('computes an id when the environment carries none', () => {

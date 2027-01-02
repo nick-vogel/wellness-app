@@ -7,12 +7,9 @@ export async function up({ db, payload, req }: MigrateUpArgs): Promise<void> {
   ALTER TABLE "foods" ADD COLUMN "barcode" varchar;
   CREATE UNIQUE INDEX "foods_barcode_idx" ON "foods" USING btree ("barcode");`)
 
-  // Bootstrap the first admin: the role field is admin-writable only, so no
-  // account could ever grant the first one through the API. Same hard-coded
-  // household email the seed uses; on a fresh database (CI's chain check, a
-  // new install) this matches zero rows and is a no-op.
-  await db.execute(sql`
-   UPDATE "users" SET "role" = 'admin' WHERE "email" = 'alex@example.com';`)
+  // On the install this ran on first, it also made one member an admin by email.
+  // A new database has no member yet, so that matched nobody, and the first
+  // admin comes from `"role": "admin"` in the seed's members.json.
 }
 
 export async function down({ db, payload, req }: MigrateDownArgs): Promise<void> {

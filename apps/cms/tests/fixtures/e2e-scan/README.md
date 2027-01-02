@@ -9,4 +9,4 @@ that the unit tests assert against. Mixing the two would let an invented product
 answer a test whose whole value is that the data is real.
 
 A barcode with no file here is served as a MISS, which is what Open Food Facts
-answers for an unknown barcode: HTTP 200 with `status: 0`.
+answers for an unknown barcode: HTTP 404 with `status: 0`.

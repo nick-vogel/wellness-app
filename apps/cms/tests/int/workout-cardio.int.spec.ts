@@ -29,13 +29,19 @@ describe('cardio session logs', () => {
     })
   })
 
-  it('creates an ad-hoc cardio session with distance + time and no program', async () => {
-    const log = await payload.create({
+  it('reads back an ad-hoc cardio session with distance + time and no program', async () => {
+    const { id } = await payload.create({
       collection: 'session-logs',
       data: {
         member: alex.id,
         entries: [{ exercise: walk.id, distance: 2.1, durationSeconds: 1920 }],
       },
+      user: alex,
+      overrideAccess: false,
+    })
+    const log = await payload.findByID({
+      collection: 'session-logs',
+      id,
       user: alex,
       overrideAccess: false,
     })

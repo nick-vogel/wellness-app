@@ -80,14 +80,15 @@ describe('with-env, where it stops', () => {
 })
 
 // `pnpm env:check` with neither source: no secrets repo and no `apps/cms/.env`.
-// It says so and fails, before any `sops` would run.
+// It says so and fails, before any `sops` would run. It starts in another folder,
+// as a script called by its absolute path does, and still has to read this checkout.
 describe('env:check, where it stops', () => {
   it(
-    'fails with exit 1 and names the app when there is no SOPS file and no .env',
+    'reads this checkout from another folder, and fails with exit 1 when there is no SOPS file and no .env',
     { skip: cmsDotenv && 'apps/cms/.env exists in this checkout' },
     () => {
       const run = spawnSync(process.execPath, [CHECK], {
-        cwd: REPO_ROOT,
+        cwd: mkdtempSync(join(tmpdir(), 'elsewhere-')),
         env: shellWithoutExpected({ SOPS_ENV_DIR: mkdtempSync(join(tmpdir(), 'no-envs-')), PATH: nodeOnlyPath() }),
         encoding: 'utf8',
       })

@@ -1,6 +1,5 @@
-// Single source of workout name canonicalization (Decision 5), shared by
-// workouts.ts and verify-workouts.ts so the verify script's fresh re-parse
-// applies the identical transform and never flags false mismatches.
+// The one place workout names are made canonical, so the seed and the fresh
+// parse in verify-workouts.ts never disagree about a name.
 
 // Applied to ALL seeded names, categories and exercises alike: collapse
 // runs of whitespace and drop spaces around slashes, so the sheet's literal
@@ -11,11 +10,9 @@ export const normalizeWorkoutName = (raw: string): string =>
     .replace(/\s+/g, ' ')
     .replace(/\s*\/\s*/g, '/')
 
-// Sheet-to-library aliases, applied AFTER normalization to exercise
-// references in day templates and program rows. One entry, confirmed by
-// Alex 2026-07-09: the "A Legs" column's "BB Squat" is the library's
-// "BB Back Squat". Any other unmatched name throws at seed time (fail loud,
-// resolve with Alex, extend this map).
+// Sheet-to-library aliases, applied AFTER normalization to exercise references
+// in day templates and program rows. Any other name that isn't in the library
+// stops the seed: fix the sheet, or add the name here.
 const EXERCISE_ALIASES: Record<string, string> = {
   'BB Squat': 'BB Back Squat',
 }

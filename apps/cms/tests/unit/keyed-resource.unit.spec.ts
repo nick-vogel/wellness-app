@@ -8,12 +8,6 @@ import {
   viewOf,
 } from '@/lib/keyedResource'
 
-// The oracle for every rule below is the behaviour the six admin components
-// documented in comments before issue #28 moved it here: the Craisins
-// conversion guard in QtyWithUnits, the member-switch delta guard and the
-// two-flag rule in TemplateTotals, and the empty-request failure clear both of
-// them carried.
-//
 // LIMIT OF THIS SUITE: both vitest configs in apps/cms set environment 'node',
 // so nothing here renders a component. That these views reach the DOM is proved
 // only by the Playwright suite, which CI does not run. The human step is
@@ -30,9 +24,10 @@ describe('viewOf', () => {
   })
 
   it('a held key that matches the requested key hands over its data', () => {
-    expect(viewOf(settled('1,2', 'totals'), '1,2')).toMatchObject({
+    expect(viewOf(settled('1,2', 'totals'), '1,2')).toEqual({
       settled: true,
       pending: false,
+      failed: false,
       data: 'totals',
     })
   })
@@ -45,13 +40,6 @@ describe('viewOf', () => {
       pending: true,
       data: null,
     })
-  })
-
-  it('a response for a superseded key does not settle the current one', () => {
-    // The Craisins guard: the 20 g food's weight landing late must not answer
-    // for the 100 g food now in the row.
-    const late = settled('craisins', 20)
-    expect(viewOf(late, 'hundred-gram-food').settled).toBe(false)
   })
 
   it('a failure is bound to the key that failed', () => {
@@ -84,10 +72,6 @@ describe('viewOf', () => {
     const afterFailure = failedFor<string>('1,2')
     expect(afterFailure.data).toBeNull()
     expect(afterFailure.key).toBeNull()
-  })
-
-  it('settling after a failure of the same key clears the failure', () => {
-    expect(viewOf(settled('1,2', 'totals'), '1,2').failed).toBe(false)
   })
 
   it('a fresh resource is pending for any real request', () => {

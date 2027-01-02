@@ -44,6 +44,9 @@ const writeOwnSyncToken = async (
   `)
 }
 
+// A member with no token disconnected while this ran. The phone keeps the time
+// of every 200, and a row without it reads there as a lost database, so the
+// phone would start over (wellness#202). Another token is another connection.
 const recordLastSyncedAt = async (
   req: PayloadRequest,
   memberId: number | string,
@@ -53,7 +56,8 @@ const recordLastSyncedAt = async (
   await postgresDrizzle(req).execute(sql`
     update users
     set sync_token_last_synced_at = ${syncedAt}, updated_at = now()
-    where id = ${memberId} and sync_token_token_hash = ${tokenHash}
+    where id = ${memberId}
+      and (sync_token_token_hash = ${tokenHash} or sync_token_token_hash is null)
   `)
 }
 
@@ -368,7 +372,10 @@ export const healthSyncEndpoints: Endpoint[] = [
       const { token, tokenHash } = generateSyncToken()
       const createdAt = new Date().toISOString()
       await writeOwnSyncToken(req, { tokenHash, createdAt })
-      return json({ token, createdAt }, 201, { 'Cache-Control': 'no-store' })
+      // The phone keeps its place in Apple Health per member, so it has to know
+      // whose token this is (wellness#202).
+      const member = { id: req.user.id, name: req.user.name }
+      return json({ token, createdAt, member }, 201, { 'Cache-Control': 'no-store' })
     },
   },
   {

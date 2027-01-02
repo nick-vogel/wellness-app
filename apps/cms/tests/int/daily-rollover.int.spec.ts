@@ -1,10 +1,10 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, afterAll, expect, vi } from 'vitest'
 import type { Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
+import { callEndpoint } from './helpers/endpoint'
 import { dateStringInTz } from '@/lib/day'
 
 // Step 7 gate (AC 12): rows for date D remain queryable after "today"
@@ -16,18 +16,8 @@ let payload: Payload
 let member: User
 let food: Food
 
-const stateEndpoint = () => {
-  const found = dailyEndpoints.find((e) => e.path === '/daily/state' && e.method === 'get')
-  if (!found) throw new Error('no state endpoint')
-  return found
-}
-
-const getState = async (user: User) => {
-  const req = (await createLocalReq({ user }, payload)) as PayloadRequest
-  ;(req as { query?: unknown }).query = {}
-  const res = await stateEndpoint().handler(req)
-  return (await res.json()) as { date: string; rows: { id: number }[] }
-}
+const getState = async (user: User) =>
+  (await callEndpoint<{ date: string; rows: { id: number }[] }>('/daily/state', 'get', user)).body
 
 const serverToday = () =>
   dateStringInTz(new Date(), Intl.DateTimeFormat().resolvedOptions().timeZone)
@@ -62,9 +52,7 @@ describe('daily rollover, retention, household-tz boundary (AC 12)', () => {
     // to an instant OUTSIDE the UTC 11:00-12:00 window. Midway (UTC-11) and
     // Fiji (UTC+12) are 23 hours apart, so outside that window they are on
     // different calendar dates and at least one of them must differ from the
-    // server zone's date, whatever zone this machine runs in. Review pass B2:
-    // the previous real-clock version deterministically failed in that
-    // window once a day.
+    // server zone's date, whatever zone this machine runs in.
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-07-09T02:00:00Z'))
 

@@ -7,7 +7,6 @@ import {
   canonicalJson,
   collectTests,
   failureDetail,
-  escapeRegex,
   exactGrep,
   parseProbeOutput,
   playwrightEnv,
@@ -21,16 +20,8 @@ import {
   type ListedSuite,
 } from '../e2e/gates/lib'
 
-// Guards the pure parts of the gate harness (`tests/e2e/gates/lib.ts`).
-//
-// WHY THIS FILE EXISTS. `collectTests` has a known failure mode that is SILENT:
-// a walk that reads only `suites[].specs[]` returns one test fewer than the
-// suite contains, because a `test.describe` block becomes a CHILD suite. The
-// gate hardcodes no expected count (deliberately, so the phase 3 rename needs no
-// edit), so an undercount would not fail anything - gate-each-test would simply
-// check one test fewer and exit 0. Flattening the recursion is exactly the kind
-// of "obvious simplification" a later refactor makes. These tests are what stops
-// it.
+// A `test.describe` block is a CHILD suite, so the walk must recurse. A flat walk
+// finds fewer tests, and the gate still exits 0.
 
 /** Mirrors the real reporter output shape, including one nested describe block. */
 const REPORTER_FIXTURE: ListedSuite[] = [
@@ -40,13 +31,13 @@ const REPORTER_FIXTURE: ListedSuite[] = [
     specs: [{ title: 'unauthenticated visit redirects to /login' }, { title: 'enroll via link' }],
   },
   {
-    title: 'z-meal-builder.e2e.spec.ts',
-    file: 'z-meal-builder.e2e.spec.ts',
+    title: 'meal-builder.e2e.spec.ts',
+    file: 'meal-builder.e2e.spec.ts',
     specs: [{ title: 'meal builder: desktop-only guard' }],
     suites: [
       {
         title: 'signed-out route',
-        file: 'z-meal-builder.e2e.spec.ts',
+        file: 'meal-builder.e2e.spec.ts',
         specs: [{ title: 'meal builder: the route renders signed in and redirects signed out' }],
       },
     ],
@@ -86,7 +77,7 @@ describe('collectTests: the reporter walk', () => {
 
   it('attributes a nested test to its own file, not to a sibling', () => {
     const nested = collectTests(REPORTER_FIXTURE).find((t) => t.titlePath.startsWith('signed-out'))
-    expect(nested?.file).toBe('tests/e2e/z-meal-builder.e2e.spec.ts')
+    expect(nested?.file).toBe('tests/e2e/meal-builder.e2e.spec.ts')
   })
 
   it('THROWS on a top-level suite with no file rather than emitting a broken path', () => {
@@ -103,12 +94,8 @@ describe('collectTests: the reporter walk', () => {
 })
 
 describe('exactGrep: selecting one test and only one', () => {
-  // CRITICAL: `-g` is NOT matched against the bare title. Playwright matches it
-  // against `test._grepTitleWithTags()`, which joins the root title, the PROJECT
-  // name, the FILE name, any describe titles and the test title with spaces.
-  // These tests build that string, because an earlier version of them asserted
-  // against the bare title, passed, and certified a pattern that selected ZERO
-  // tests in the real runner.
+  // `-g` is matched against the project name, the file name, any describe titles
+  // and the test title, joined with spaces. It is not matched against the title.
   const matched = (file: string, titlePath: string) =>
     `chromium ${file.split('/').pop()} ${titlePath}`
 
@@ -117,15 +104,8 @@ describe('exactGrep: selecting one test and only one', () => {
   it('selects the test against the string Playwright really matches', () => {
     const pattern = new RegExp(exactGrep(FILE, 'adds food'))
     expect(pattern.test(matched(FILE, 'adds food'))).toBe(true)
-  })
-
-  it('does NOT anchor the front, because the matched string starts with the project name', () => {
-    // The regression this replaces: `^adds food$` can never match
-    // "chromium passkey.e2e.spec.ts adds food", so every -g invocation returned
-    // "No tests found" and the gate reported a false FAIL on all 30 tests.
-    const pattern = exactGrep(FILE, 'adds food')
-    expect(pattern.startsWith('^')).toBe(false)
-    expect(new RegExp(pattern).test(matched(FILE, 'adds food'))).toBe(true)
+    // The project name comes first, so the pattern must not anchor the front or name one.
+    expect(pattern.test('webkit passkey.e2e.spec.ts adds food')).toBe(true)
   })
 
   it('rejects a LONGER title that merely starts with this one', () => {
@@ -135,11 +115,11 @@ describe('exactGrep: selecting one test and only one', () => {
 
   it('rejects a title in a DIFFERENT file, so a shared title cannot run twice', () => {
     const pattern = new RegExp(exactGrep(FILE, 'adds food'))
-    expect(pattern.test(matched('tests/e2e/z-scan.e2e.spec.ts', 'adds food'))).toBe(false)
+    expect(pattern.test(matched('tests/e2e/scan.e2e.spec.ts', 'adds food'))).toBe(false)
   })
 
   it('selects a NESTED test, whose titlePath carries its describe title', () => {
-    const file = 'tests/e2e/z-meal-builder.e2e.spec.ts'
+    const file = 'tests/e2e/meal-builder.e2e.spec.ts'
     const titlePath = 'signed-out route meal builder: the route renders signed in'
     expect(new RegExp(exactGrep(file, titlePath)).test(matched(file, titlePath))).toBe(true)
   })
@@ -167,10 +147,6 @@ describe('exactGrep: selecting one test and only one', () => {
       ),
     ).toBe(false)
   })
-
-  it('escapeRegex on its own leaves the pattern UNANCHORED, which is why exactGrep exists', () => {
-    expect(new RegExp(escapeRegex('adds food')).test(matched(FILE, 'adds food twice'))).toBe(true)
-  })
 })
 
 describe('selectedNothing: a zero-selection is an instrument error, not a failure', () => {
@@ -195,12 +171,10 @@ describe('selectedNothing: a zero-selection is an instrument error, not a failur
 
 describe('instrumentError: a parked test is not a passing test', () => {
   it('flags a run where the selected test was SKIPPED', () => {
-    // `test.skip` is still FOUND by -g, so Playwright exits 0 with "1 skipped".
-    // Without this the gate prints PASS for a test that never executed.
+    // `test.skip` and `test.fixme` are still FOUND by -g, so Playwright exits 0
+    // with "1 skipped". Without this the gate prints PASS for a test that never
+    // executed.
     expect(instrumentError('Running 1 test using 1 worker\n  1 skipped')).toMatch(/SKIPPED/)
-  })
-
-  it('flags a fixme the same way', () => {
     expect(instrumentError('Running 2 tests using 1 worker\n  2 skipped')).toMatch(/SKIPPED/)
   })
 
@@ -226,10 +200,8 @@ describe('instrumentError: a parked test is not a passing test', () => {
   })
 
   it('does not mistake a zero count for a skip', () => {
-    // The fixture carries NO passed/failed line on purpose. With `1 passed`
-    // present, the suppressor clause makes this pass whether the count pattern
-    // is `[1-9]\d*` or a sloppy `\d+`, so the test proved nothing. Alone,
-    // `0 skipped` discriminates: it must not read as "everything was skipped".
+    // No passed or failed line on purpose: with one, this passes whatever the
+    // count pattern is.
     expect(skippedEverything('  0 skipped')).toBe(false)
   })
 })
@@ -242,9 +214,8 @@ describe('playwrightEnv: E2E_KEEP_DB cannot leak in from the shell', () => {
     // spec that fails alone on a clean seed could pass, which is the exact
     // false verdict these gates exist to prevent.
     const env = playwrightEnv(false, { E2E_KEEP_DB: '1', PATH: '/usr/bin' })
-    expect(env.E2E_KEEP_DB).toBe('')
     // global-setup tests `=== '1'`, so an empty string reseeds.
-    expect(env.E2E_KEEP_DB === '1').toBe(false)
+    expect(env.E2E_KEEP_DB).toBe('')
   })
 
   it('sets E2E_KEEP_DB=1 on a chained invocation', () => {
@@ -266,18 +237,13 @@ describe('playwrightEnv: E2E_KEEP_DB cannot leak in from the shell', () => {
   })
 })
 
-describe('baseName and resolveFile: surviving the phase 3 rename', () => {
-  it('strips the directory, the suffix and the z- prefix', () => {
-    expect(baseName('tests/e2e/z-daily-view.e2e.spec.ts')).toBe('daily-view')
+describe('baseName and resolveFile: a curated pair names its files', () => {
+  it('strips the directory and the suffix', () => {
+    expect(baseName('tests/e2e/daily-view.e2e.spec.ts')).toBe('daily-view')
     expect(baseName('tests/e2e/passkey.e2e.spec.ts')).toBe('passkey')
   })
 
-  it('resolves a base name before the rename', () => {
-    const files = ['tests/e2e/z-daily-view.e2e.spec.ts', 'tests/e2e/passkey.e2e.spec.ts']
-    expect(resolveFile(files, 'daily-view')).toBe('tests/e2e/z-daily-view.e2e.spec.ts')
-  })
-
-  it('resolves the SAME base name after the rename, which is the point', () => {
+  it('resolves a base name to its spec file', () => {
     const files = ['tests/e2e/daily-view.e2e.spec.ts', 'tests/e2e/passkey.e2e.spec.ts']
     expect(resolveFile(files, 'daily-view')).toBe('tests/e2e/daily-view.e2e.spec.ts')
   })
@@ -328,19 +294,16 @@ describe('the macroTargets probe: reading a value out of a noisy Payload boot (A
 })
 
 describe('failureDetail: the gate has to be able to say why IT failed', () => {
-  // THE REGRESSION. The AC 9 probe mismatch is raised by the gate itself, not by
-  // Playwright, and every invocation in the chain had passed. The first version
-  // of that message used none of the tokens this filter keeps, so the report
-  // printed a column of green ticks, said FAIL, and gave no reason at all.
+  // The gate raises the AC 9 mismatch itself, so the filter must keep its lines too.
   const CHAIN_OUTPUT = [
     '[WebServer] - ready in 1.2s',
-    '  ✓  1 [chromium] › tests/e2e/z-pwa.e2e.spec.ts:1:30 › the icons are served (225ms)',
+    '  ✓  1 [chromium] › tests/e2e/pwa.e2e.spec.ts:1:30 › the icons are served (225ms)',
     '  2 passed (12.8s)',
     '[WebServer] GET / 200',
     "Error: AC 9 FAILED - Alex's macroTargets did not survive the daily-view invocation.",
     'Expected (baseline, read after the chain\'s fresh invocation): {"calories":2023}',
     'Received (read after daily-view): null',
-    'Error: z-daily-view mutates them and must restore them in teardown.',
+    'Error: daily-view mutates them and must restore them in teardown.',
   ].join('\n')
 
   it('keeps every line of the AC 9 mismatch message', () => {
@@ -355,20 +318,16 @@ describe('failureDetail: the gate has to be able to say why IT failed', () => {
   })
 
   it('keeps a real Playwright assertion failure too', () => {
-    const output = ['  1) z-scan.e2e.spec.ts:64:1 › scan a barcode', '    Expected: 1', '    Received: 0'].join('\n')
+    const output = ['  1) scan.e2e.spec.ts:64:1 › scan a barcode', '    Expected: 1', '    Received: 0'].join('\n')
     expect(failureDetail(output)).toContain('Received: 0')
   })
 })
 
 describe('invocationOutputDir: a gate run must not wipe its own evidence', () => {
-  // THE REGRESSION THIS ENCODES (#29). Playwright CLEANS `outputDir` at the
-  // start of every invocation, and a gate run is 74 invocations against one
-  // default `test-results/`. So the trace `workout-admin.e2e.spec.ts` asks for
-  // with `trace: 'retain-on-failure'` is deleted by the NEXT chain before
-  // anyone reads it: on 2026-08-12 a gate log named a trace path that no longer
-  // existed on disk. Every invocation therefore gets its OWN directory.
+  // Playwright cleans `outputDir` at the start of every invocation, so two that
+  // share one lose the first one's trace.
   const inv = (files: string[], grep?: string) => ({ files, grep })
-  const FILE = 'tests/e2e/z-daily-view.e2e.spec.ts'
+  const FILE = 'tests/e2e/daily-view.e2e.spec.ts'
 
   it('gives two invocations of the SAME file two different directories', () => {
     expect(invocationOutputDir(1, inv([FILE]))).not.toBe(invocationOutputDir(2, inv([FILE])))
@@ -388,7 +347,7 @@ describe('invocationOutputDir: a gate run must not wipe its own evidence', () =>
   })
 
   it('never emits a path separator or a space from a -g title path', () => {
-    const dir = invocationOutputDir(3, inv([FILE], 'z-scan.e2e.spec.ts adds a food/drink$'))
+    const dir = invocationOutputDir(3, inv([FILE], 'scan.e2e.spec.ts adds a food/drink$'))
     expect(dir.split('/').slice(2).join('/')).not.toMatch(/[/\s]/)
   })
 
@@ -399,10 +358,7 @@ describe('invocationOutputDir: a gate run must not wipe its own evidence', () =>
   })
 })
 
-describe('portPreflightError: fourteen chains failing is one stray dev server', () => {
-  // A gate run with a dev server already on 3000 or 3001 fails EVERY chain with
-  // "already used", because both webServers set `reuseExistingServer: false`.
-  // That reads as catastrophic and is not. The gate says it once, up front.
+describe('portPreflightError: every chain failing is one stray dev server', () => {
   it('is silent when both ports are free', () => {
     expect(portPreflightError([])).toBeNull()
   })

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import {
+  BAD_TIME_REFUSAL,
   formatReadingTimestamp,
   formatShortDay,
   householdDateTimeToIso,
@@ -11,8 +12,9 @@ import {
 } from '@wellness/weight'
 
 import { ErrorLine } from '@/components/ErrorLine'
+import { NavButton } from '@/components/NavButton'
 import { WeightChart } from '@/components/WeightChart'
-import { api } from '@/lib/api'
+import { api, expectOk } from '@/lib/api'
 import { onHealthSynced } from '@/lib/iosApp'
 
 type WeightSummaryResponse = WeightSummary & {
@@ -40,7 +42,7 @@ function WeightPage() {
   const [submitting, setSubmitting] = useState(false)
   const [entryError, setEntryError] = useState<string | null>(null)
 
-  const [editingId, setEditingId] = useState<number | string | null>(null)
+  const [editingId, setEditingId] = useState<number | null>(null)
   const [editInitialWeight, setEditInitialWeight] = useState('')
   const [editWeight, setEditWeight] = useState('')
   const [editInitialDateTime, setEditInitialDateTime] = useState('')
@@ -48,19 +50,16 @@ function WeightPage() {
   const [editBusy, setEditBusy] = useState(false)
   const [editError, setEditError] = useState<string | null>(null)
 
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | string | null>(null)
-  const [deleteBusyId, setDeleteBusyId] = useState<number | string | null>(null)
-  const [rowError, setRowError] = useState<{ id: number | string; message: string } | null>(null)
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
+  const [deleteBusyId, setDeleteBusyId] = useState<number | null>(null)
+  const [rowError, setRowError] = useState<{ id: number; message: string } | null>(null)
 
   const timezone = summary?.timezone ?? 'America/New_York'
   const maxDateTime = isoToHouseholdDateTime(new Date().toISOString(), timezone)
 
   const refetch = useCallback(async () => {
     const res = await api('/weight/summary')
-    if (!res.ok) {
-      const data = (await res.json().catch(() => ({}))) as { error?: string }
-      throw new Error(data.error ?? 'Could not load weight readings.')
-    }
+    await expectOk(res, 'Could not load weight readings.')
     const next = (await res.json()) as WeightSummaryResponse
     setSummary(next)
     setLoadError(null)
@@ -98,7 +97,7 @@ function WeightPage() {
     if (showDateTime && dateTimeInput.trim() !== '') {
       const iso = householdDateTimeToIso(dateTimeInput, timezone)
       if (!iso) {
-        setEntryError('Enter a valid date and time.')
+        setEntryError(BAD_TIME_REFUSAL)
         return
       }
       body.recordedAt = iso
@@ -111,10 +110,7 @@ function WeightPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string }
-        throw new Error(data.error ?? 'Could not save your weight.')
-      }
+      await expectOk(res, 'Could not save your weight.')
       setWeightInput('')
       setShowDateTime(false)
       setDateTimeInput('')
@@ -165,7 +161,7 @@ function WeightPage() {
     if (timeChanged) {
       const iso = householdDateTimeToIso(editDateTime, timezone)
       if (!iso) {
-        setEditError('Enter a valid date and time.')
+        setEditError(BAD_TIME_REFUSAL)
         return
       }
       body.recordedAt = iso
@@ -178,10 +174,7 @@ function WeightPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string }
-        throw new Error(data.error ?? 'Could not update the reading.')
-      }
+      await expectOk(res, 'Could not update the reading.')
       setEditingId(null)
       await refetch()
     } catch (err) {
@@ -196,10 +189,7 @@ function WeightPage() {
     setRowError(null)
     try {
       const res = await api(`/weight/readings/${reading.id}`, { method: 'DELETE' })
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string }
-        throw new Error(data.error ?? 'Could not delete the reading.')
-      }
+      await expectOk(res, 'Could not delete the reading.')
       setConfirmDeleteId(null)
       await refetch()
     } catch (err) {
@@ -214,24 +204,9 @@ function WeightPage() {
       <header className="flex items-center justify-between gap-2">
         <h1 className="text-2xl font-bold text-indigo-900">Weight</h1>
         <nav className="flex items-center gap-2">
-          <Link
-            to="/"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-2.5 text-sm font-medium text-indigo-800"
-          >
-            Today
-          </Link>
-          <Link
-            to="/workouts"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-2.5 text-sm font-medium text-indigo-800"
-          >
-            Workouts
-          </Link>
-          <Link
-            to="/account"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-2.5 text-sm font-medium text-indigo-800"
-          >
-            Account
-          </Link>
+          <NavButton to="/" className="px-2.5">Today</NavButton>
+          <NavButton to="/workouts" className="px-2.5">Workouts</NavButton>
+          <NavButton to="/account" className="px-2.5">Account</NavButton>
         </nav>
       </header>
 

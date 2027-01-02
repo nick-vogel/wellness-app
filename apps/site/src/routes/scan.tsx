@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
-import { createFileRoute, Link } from '@tanstack/react-router'
+import { createFileRoute } from '@tanstack/react-router'
 import type { Scan, User } from '@wellness/types'
 import { recordedScan } from '@wellness/scan-record'
 
 import { AllergenNote } from '@/components/allergens'
-import { NewFoodForm } from '@/components/NewFoodForm'
+import { ErrorLine } from '@/components/ErrorLine'
+import { NavButton } from '@/components/NavButton'
+import { MACROS, NewFoodForm } from '@/components/NewFoodForm'
 import { ScanSheet, type ScanOutcome } from '@/components/ScanSheet'
 import { api } from '@/lib/api'
 import { humanTimestamp } from '@/lib/dates'
@@ -12,10 +14,9 @@ import { foodsByBarcode, SCAN_REASON_FACT, type ScanReason } from '@/lib/scan'
 
 // The scan screen (#31).
 //
-// It exists because the only way to scan a barcode used to be through "Add an
-// item" on the daily view, which is the log-what-I-am-eating flow and ends in a
-// form that creates a food. Checking a packet in a shop therefore cost a food
-// record for something nobody might buy.
+// It is for checking a packet in a shop. "Add an item" on the daily view scans
+// too, but that is the log-what-I-am-eating flow and ends in logging the food or
+// in a form that creates one, which is wrong for something nobody might buy.
 //
 // SO A SCAN WRITES NOTHING TO `foods`. A history entry can still be turned into
 // one, deliberately, by one tap (#32), and that is the ONLY path by which the
@@ -34,19 +35,13 @@ import { foodsByBarcode, SCAN_REASON_FACT, type ScanReason } from '@/lib/scan'
 // The page shows the history FIRST and opens the camera only when the member
 // asks for it, so the camera permission is not demanded by arriving here.
 
-/** A history row at depth 1: the member relationship comes back populated. */
-type HistoryEntry = Omit<Scan, 'member'> & { member: number | User }
+/** What the list asks for: not the source record, and only the name of the member. */
+type HistoryEntry = Omit<Scan, 'member' | 'raw' | 'evidence'> & {
+  member: number | Pick<User, 'id' | 'name'>
+}
 
-const memberName = (member: number | User): string =>
+const memberName = (member: HistoryEntry['member']): string =>
   typeof member === 'object' ? member.name : 'Someone'
-
-const MACROS = [
-  { key: 'calories', label: 'Calories' },
-  { key: 'protein', label: 'Protein' },
-  { key: 'carbs', label: 'Carbs' },
-  { key: 'fat', label: 'Fat' },
-  { key: 'fiber', label: 'Fiber' },
-] as const
 
 /** The heading for every outcome that is not a hit. */
 const HEADING: Record<ScanReason, (barcode: string | null) => string> = {
@@ -57,6 +52,10 @@ const HEADING: Record<ScanReason, (barcode: string | null) => string> = {
   'no-camera': () => 'No camera on this device',
   manual: () => 'Nothing scanned',
 }
+
+/** A product's heading. Open Food Facts has products that nobody has named. */
+const productHeading = (name: string | null | undefined, barcode: string | null): string =>
+  name || `Product with no name (${barcode})`
 
 export const Route = createFileRoute('/scan')({
   component: ScanView,
@@ -91,8 +90,13 @@ function ScanView() {
       // "is there a session" rule with no field restrictions, so a plain depth=1
       // would ship both members' session tokens and passkey public keys to the
       // browser to render one word.
+      //
+      // `raw` and `evidence` are the source record, most of each row's size, and
+      // the page reads neither. `pagination=false` keeps the limit and leaves out
+      // the count of all scans.
       const res = await api(
-        '/scans?limit=100&depth=1&sort=-createdAt&populate[users][name]=true',
+        '/scans?limit=100&depth=1&sort=-createdAt&populate[users][name]=true' +
+          '&select[raw]=false&select[evidence]=false&pagination=false',
       )
       if (!res.ok) throw new Error('could not load the scan history')
       const data = (await res.json()) as { docs: HistoryEntry[] }
@@ -133,12 +137,7 @@ function ScanView() {
         <h1 className="text-xl font-bold text-indigo-900">Scan</h1>
         <nav className="flex items-center gap-3">
           {me ? <span className="text-sm text-neutral-600">{me.name}</span> : null}
-          <Link
-            to="/"
-            className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-          >
-            Today
-          </Link>
+          <NavButton to="/">Today</NavButton>
         </nav>
       </header>
 
@@ -158,7 +157,7 @@ function ScanView() {
         Scan a packet
       </button>
 
-      {error ? <p className="text-sm text-red-700">{error}</p> : null}
+      {error ? <ErrorLine message={error} /> : null}
 
       {outcome ? <Result outcome={outcome} /> : null}
 
@@ -229,9 +228,11 @@ function Entry({
       data-barcode={entry.barcode}
     >
       <p className="font-medium" data-testid="scan-entry-name">
-        {/* A miss has no product name, and the barcode is then the only thing
-            identifying the row. That is correct: there is no product to name. */}
-        {entry.productName ?? `Not in the database (${entry.barcode})`}
+        {/* On a miss the barcode is the only thing identifying the row. That is
+            correct: there is no product to name. */}
+        {recorded.reason
+          ? HEADING[recorded.reason](entry.barcode)
+          : productHeading(entry.productName, entry.barcode)}
       </p>
       <p className="mt-1 text-sm text-neutral-600" data-testid="scan-entry-when">
         {humanTimestamp(entry.createdAt)}, checked by {memberName(entry.member)}
@@ -275,7 +276,9 @@ function Result({ outcome }: { outcome: ScanOutcome }) {
             MISS may be headed "not in the database". A rate limited or failed
             lookup never asked, so heading it that way would be the exact claim
             the endpoint refuses to record. */}
-        {outcome.prefill?.name || HEADING[outcome.reason ?? 'manual'](outcome.barcode)}
+        {outcome.prefill
+          ? productHeading(outcome.prefill.name, outcome.barcode)
+          : HEADING[outcome.reason ?? 'manual'](outcome.barcode)}
       </h2>
 
       {outcome.reason ? (

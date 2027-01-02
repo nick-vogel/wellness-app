@@ -32,17 +32,14 @@ export const api = <T,>(page: Page, path: string, init?: RequestInit): Promise<T
     { url: `${CMS_URL}${path}`, init: init ?? {} },
   ) as Promise<T>
 
-/** The signed-in caller's own user row. */
-export const me = (page: Page) =>
-  page.evaluate(
-    // The callback is serialized into the BROWSER, so it cannot close over the
-    // Node-side CMS_URL import. The origin is passed in as an argument.
-    (cms) => fetch(`${cms}/api/users/me`, { credentials: 'include' }).then((r) => r.json()),
-    CMS_URL,
-  )
-
 export const createFood = (page: Page, body: unknown) =>
   api<{ doc: { id: number } }>(page, '/api/foods', {
     method: 'POST',
     body: JSON.stringify(body),
+  }).then((r) => r.doc.id)
+
+export const createDinner = (page: Page, name: string) =>
+  api<{ doc: { id: number } }>(page, '/api/dinners', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
   }).then((r) => r.doc.id)

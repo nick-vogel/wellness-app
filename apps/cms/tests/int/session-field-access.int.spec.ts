@@ -4,74 +4,60 @@ import config from '@/payload.config'
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { User } from '@/payload-types'
 
-import { passkeyEndpoints } from '@/lib/auth/endpoints'
-import { createSessionCookie, type UserWithSessions } from '@/lib/auth/sessions'
+import { createSessionCookie } from '@/lib/auth/sessions'
+import { restCall, signedInUser } from './helpers/rest'
 
-// Payload 3.97.0 changed baseSessionsField read access from `user?.id === doc?.id`
-// to `user?.id != null && user.id === doc?.id`. The old check was true when both
-// ids were missing, so a requester with no id could query the sessions array.
-// Users imports that field unchanged. Logout reads the caller's own sessions
-// with overrideAccess: false, so the stricter check still has to return them.
+// Session ids are readable by their owner only.
 
 let payload: Payload
 
-const logout = passkeyEndpoints.find((endpoint) => endpoint.path === '/logout')
-if (!logout) throw new Error('logout endpoint missing')
-
-describe('session field access requires a user id', () => {
+describe('session ids', () => {
   let member: User
+  let firstCookie: string
+
+  const storedSessions = async () =>
+    (
+      await payload.findByID({
+        collection: 'users',
+        id: member.id,
+        showHiddenFields: true,
+      })
+    ).sessions ?? []
 
   beforeAll(async () => {
     payload = await getPayload({ config: await config })
-    member = await payload.create({
-      collection: 'users',
-      data: { name: 'Session Access', email: 'session-field-access@example.com' },
-    })
-    // createSessionCookie appends to the sessions on the object it is given.
-    // A create() result has none, so the second call has to see the first.
-    await createSessionCookie(payload, member)
-    member = (await payload.findByID({
-      collection: 'users',
-      id: member.id,
-      showHiddenFields: true,
-    })) as User
+    ;({ user: member, cookie: firstCookie } = await signedInUser(payload, {
+      name: 'Session Access',
+      email: 'session-field-access@example.com',
+      role: 'member',
+    }))
     await createSessionCookie(payload, member)
   })
 
-  it('rejects a sessions.id query when the requester has no id', async () => {
+  it('cannot be queried by the other member, the admin role included', async () => {
+    const other = await payload.create({
+      collection: 'users',
+      data: { name: 'Session Other', email: 'session-field-other@example.com', role: 'admin' },
+    })
+    const [session] = await storedSessions()
+
     await expect(
       payload.find({
         collection: 'users',
         overrideAccess: false,
-        user: { collection: 'users' } as User,
-        where: { 'sessions.id': { equals: 'session-id' } },
+        user: other,
+        where: { 'sessions.id': { equals: session!.id } },
       }),
     ).rejects.toThrow('The following path cannot be queried: sessions.id')
   })
 
   it('logout removes only the current passkey session', async () => {
-    const before = (await payload.findByID({
-      collection: 'users',
-      id: member.id,
-      showHiddenFields: true,
-    })) as UserWithSessions
-    const sessions = before.sessions ?? []
-    expect(sessions.length).toBe(2)
-    const [current, kept] = sessions
+    const sessions = await storedSessions()
+    expect(sessions).toHaveLength(2)
 
-    const res = await logout.handler({
-      payload,
-      user: { ...member, collection: 'users', _sid: current!.id },
-      headers: new Headers(),
-      json: async () => ({}),
-    } as never)
+    const res = await restCall('POST', 'users/logout', { cookie: firstCookie })
+
     expect(res.status).toBe(200)
-
-    const after = (await payload.findByID({
-      collection: 'users',
-      id: member.id,
-      showHiddenFields: true,
-    })) as UserWithSessions
-    expect(after.sessions?.map((session) => session.id)).toEqual([kept!.id])
+    expect(await storedSessions()).toEqual([sessions[1]])
   })
 })

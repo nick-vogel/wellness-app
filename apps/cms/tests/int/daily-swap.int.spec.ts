@@ -1,10 +1,11 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { Dinner, Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
+import { setChecked } from './helpers/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // Step 8 gate (AC 20): own-only day-of swap keeping slot/qty/checked, live
 // totals from the new food, template and combo definitions untouched, stamp
@@ -21,40 +22,25 @@ let raisinBowl: Food
 let eggs: Food
 let toast: Food
 
-const endpoint = (path: string, method: string) => {
-  const found = dailyEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
+const postAnswers = (user: User, body: unknown) =>
+  callEndpoint('/daily/answers', 'post', user, body)
 
-const makeReq = async (user: User | null, body?: unknown): Promise<PayloadRequest> => {
-  const req = await createLocalReq({ user: user ?? undefined }, payload)
-  ;(req as { query?: unknown }).query = {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => body ?? {}
-  return req
-}
+const postSwap = (user: User | null, body: unknown) =>
+  callEndpoint('/daily/swap', 'post', user, body)
 
-const postAnswers = async (user: User, body: unknown) =>
-  endpoint('/daily/answers', 'post').handler(await makeReq(user, body))
-
-const postSwap = async (user: User | null, body: unknown) => {
-  const res = await endpoint('/daily/swap', 'post').handler(await makeReq(user, body))
-  return { status: res.status, body: await res.json() }
-}
-
-const getState = async (user: User) => {
-  const res = await endpoint('/daily/state', 'get').handler(await makeReq(user))
-  return (await res.json()) as {
-    rows: {
-      id: number
-      mealSlot: string
-      food: { id: number; name: string }
-      qty: number
-      checked: boolean
-    }[]
-    totals: Record<string, number>
-  }
-}
+const getState = async (user: User) =>
+  (
+    await callEndpoint<{
+      rows: {
+        id: number
+        mealSlot: string
+        food: { id: number; name: string }
+        qty: number
+        checked: boolean
+      }[]
+      totals: { planned: Record<string, number> }
+    }>('/daily/state', 'get', user)
+  ).body
 
 describe('day-of item swap (AC 20)', () => {
   beforeAll(async () => {
@@ -148,7 +134,7 @@ describe('day-of item swap (AC 20)', () => {
   it('swaps an own row keeping slot, qty, checked; totals move to the new food', async () => {
     const before = await getState(alex)
     // Bowl per unit: craisin = 150+65=215 cal; raisin = 150+60=210 cal.
-    expect(before.totals.calories).toBe(215 + 70)
+    expect(before.totals.planned.calories).toBe(215 + 70)
     const bowlRow = before.rows.find((r) => r.food.id === craisinBowl.id)!
 
     const swapped = await postSwap(alex, { rowId: bowlRow.id, foodId: raisinBowl.id })
@@ -161,7 +147,7 @@ describe('day-of item swap (AC 20)', () => {
     expect(newRow.qty).toBe(bowlRow.qty)
     expect(newRow.checked).toBe(bowlRow.checked)
     // Live macros from the new food: 210 + 70.
-    expect(after.totals.calories).toBe(210 + 70)
+    expect(after.totals.planned.calories).toBe(210 + 70)
     // The swap persisted across a plain GET (stamp untouched): still raisin.
     const again = await getState(alex)
     expect(again.rows.some((r) => r.food.id === raisinBowl.id)).toBe(true)
@@ -221,13 +207,7 @@ describe('day-of item swap (AC 20)', () => {
     // counting. Swap bowl -> raisin again, check it, flip back to dinner A.
     const bowlRow = state.rows.find((r) => r.food.id === craisinBowl.id)!
     await postSwap(alex, { rowId: bowlRow.id, foodId: raisinBowl.id })
-    await payload.update({
-      collection: 'check-offs',
-      id: bowlRow.id,
-      data: { checked: true },
-      user: alex,
-      overrideAccess: false,
-    })
+    await setChecked(alex, bowlRow.id)
     await postAnswers(alex, { dinner: dinnerA.id })
     state = await getState(alex)
     const survivor = state.rows.find((r) => r.food.id === raisinBowl.id)
@@ -239,7 +219,7 @@ describe('day-of item swap (AC 20)', () => {
     // alongside and the survivor keeps counting:
     // raisin bowl 210 + craisin bowl 215 + eggs 70.
     expect(state.rows.some((r) => r.food.id === craisinBowl.id && !r.checked)).toBe(true)
-    expect(state.totals.calories).toBe(210 + 215 + 70)
+    expect(state.totals.planned.calories).toBe(210 + 215 + 70)
   })
 
   it('rejects a swap that would duplicate an existing (mealSlot, food) identity', async () => {
@@ -253,7 +233,10 @@ describe('day-of item swap (AC 20)', () => {
     expect(craisinRow.mealSlot).toBe(raisinRow.mealSlot)
 
     const attempt = await postSwap(alex, { rowId: craisinRow.id, foodId: raisinBowl.id })
-    expect(attempt.status).toBe(400)
+    expect(attempt).toEqual({
+      status: 400,
+      body: { error: 'That meal already has this food, so nothing was changed.' },
+    })
 
     const after = await getState(alex)
     expect(after.rows.find((r) => r.id === craisinRow.id)?.food.id).toBe(craisinBowl.id)

@@ -3,7 +3,7 @@
 // package.json: run one of that app's fixed commands with the local env, from
 // the secrets repo when it is there and from the app's `.env` when it is not.
 // The scripts that run through it, and the ones that stay bare, are listed in
-// CLAUDE.md under "Environment variables". `scripts/lib/with-env.mjs` says where
+// AGENTS.md under "Environment variables". `scripts/lib/with-env.mjs` says where
 // the values come from, in which order, and why it runs fixed commands only
 // (eng-pipeline#55).
 //

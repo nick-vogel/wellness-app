@@ -9,13 +9,13 @@ import { CMS_PORT, E2E_DATABASE_URL, SITE_PORT } from '../helpers/urls'
 //   pnpm exec tsx tests/e2e/gates/gate-each-test.ts [filter...]
 //   pnpm exec tsx tests/e2e/gates/gate-order.ts     [filter...]
 //
-// These are PROJECT gates for the order-independence work, not a per-PR
-// requirement: together they are 74 Playwright invocations, each booting the
-// cms and the site before a single test runs. `pnpm test:e2e` remains the
-// standing pre-PR gate.
+// These are checks to run by hand, not a per-PR requirement: together they make
+// several Playwright invocations for every spec file and one for every test, and
+// each boots the cms and the site before a single test runs. `pnpm test:e2e`
+// remains the standing pre-PR gate.
 //
 // Each gate calls `beginGateRun` before its first invocation. That runs the PORT
-// PREFLIGHT (a stray dev server on 3000 or 3001 would fail every chain with
+// PREFLIGHT (a stray dev server on either port would fail every chain with
 // "already used") and clears `test-results/gates/`, where each invocation gets
 // its OWN artifact directory so a later chain cannot delete an earlier chain's
 // trace. The failure report names the directory for every failed item.
@@ -40,15 +40,10 @@ export const specFiles = (filters: string[] = []): string[] => {
   return all.filter((f) => filters.some((needle) => f.includes(needle)))
 }
 
-/** `daily-view` from `tests/e2e/z-daily-view.e2e.spec.ts`. */
-export const baseName = (file: string): string =>
-  file.split('/').pop()!.replace(SPEC_SUFFIX, '').replace(/^z-/, '')
+/** `daily-view` from `tests/e2e/daily-view.e2e.spec.ts`. */
+export const baseName = (file: string): string => file.split('/').pop()!.replace(SPEC_SUFFIX, '')
 
-/**
- * Resolves a base name against the discovered files, tolerating the `z-` prefix
- * in either direction. This is what lets the curated pairs below survive the
- * rename in phase 3 without being rewritten.
- */
+/** Resolves a base name against the discovered files, or throws. */
 export const resolveFile = (files: string[], base: string): string => {
   const found = files.find((f) => baseName(f) === base)
   if (!found) {
@@ -68,18 +63,10 @@ export const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/
  * FILE name, any describe titles, and the test title with spaces - so the string
  * actually tested looks like `chromium passkey.e2e.spec.ts <titlePath>`.
  *
- * That has bitten this file once already, in both directions:
- *
- * - Escaping alone leaves the pattern unanchored, so a title selects any
- *   SUPERSET of itself: `adds food` would also match `adds food twice`, and the
- *   "alone" invocation would quietly run two tests.
- * - Anchoring the front with `^` selects NOTHING, because the string never
- *   starts with the title. A previous version of this function did exactly that,
- *   and every `-g` invocation returned "No tests found" - a false FAIL on all 30
- *   tests. Verified against the installed Playwright, not reasoned about.
- *
  * So the pattern pins the FILE NAME on the left and the end of the string on the
- * right. Both directions are closed, and neither depends on the project name.
+ * right. Unanchored, `adds food` would also select `adds food twice`; anchored
+ * with `^`, it would select nothing, because the string never starts with the
+ * title.
  */
 export const exactGrep = (file: string, titlePath: string): string => {
   const fileName = file.split('/').pop()!
@@ -92,8 +79,7 @@ export const exactGrep = (file: string, titlePath: string): string => {
  * A zero-selection is an INSTRUMENT ERROR, not a test failure, and the two must
  * never be reported the same way. A broken selector makes every item fail, which
  * reads exactly like the specs being broken - and that is the untruth these
- * gates exist to avoid. This is the general guard for the class of bug the
- * anchoring mistake above belongs to.
+ * gates exist to avoid.
  */
 export const selectedNothing = (output: string): boolean =>
   /No tests found/i.test(output) || /Total:\s*0 tests/i.test(output)
@@ -103,12 +89,7 @@ export const selectedNothing = (output: string): boolean =>
  *
  * `test.skip` and `test.fixme` are still FOUND by `-g`, so Playwright reports
  * "1 skipped" and exits 0. Without this, the gate prints PASS for a test that
- * never executed - the same "silently skipped case" class as a selector that
- * matches nothing, just arriving through the other door.
- *
- * No skip exists in the suite today. This is here for phases 2 and 3, where the
- * temptation to park a stubborn spec behind `test.skip` is real, and where a
- * criterion reads "this gate, filtered to X, passes".
+ * never executed.
  */
 export const skippedEverything = (output: string): boolean =>
   /\b[1-9]\d* skipped/.test(output) && !/\b[1-9]\d* (passed|failed)/.test(output)
@@ -151,11 +132,8 @@ const slug = (raw: string): string =>
 /**
  * The `--output` directory for ONE invocation.
  *
- * **Playwright CLEANS `outputDir` at the start of every run**, and a full
- * gate-order run is 74 runs sharing the default `test-results/`. So a trace
- * retained by chain 3 is deleted by chain 4 before anyone opens it. That is
- * exactly what happened on 2026-08-12: the log named a trace path that no
- * longer existed on disk, and the failure could not be diagnosed at all.
+ * **Playwright CLEANS `outputDir` at the start of every run**, so with a shared
+ * directory the next invocation would delete a trace before anyone opened it.
  *
  * The sequence number is what makes it unique, including for the two
  * invocations of the same file that case (b) runs. It is zero padded so a
@@ -181,10 +159,9 @@ export const parseLsofPids = (stdout: string): string[] =>
 /**
  * Why this gate run cannot start, or null when the ports are free.
  *
- * A stray dev server on 3000 or 3001 fails ALL fourteen chains with "already
- * used", because both webServers set `reuseExistingServer: false`. Fourteen
- * failures read as the suite collapsing, and it is one process. The gate says
- * it once, before it spends an hour proving it fourteen times.
+ * A stray dev server on either port fails EVERY chain with "already used",
+ * because both webServers set `reuseExistingServer: false`. That reads as the
+ * suite collapsing, and it is one process, so the gate says it once, up front.
  */
 export const portPreflightError = (busy: number[]): string | null => {
   if (busy.length === 0) return null
@@ -225,7 +202,7 @@ export const beginGateRun = (gate: string): void => {
   if (busy === null) {
     console.warn(
       `${gate}: lsof is not available, so the port preflight was SKIPPED. ` +
-        `A dev server on 3000 or 3001 will fail every chain with "already used".`,
+        `A dev server on ${E2E_PORTS.join(' or ')} will fail every chain with "already used".`,
     )
   } else {
     const problem = portPreflightError(busy)
@@ -291,12 +268,8 @@ export const runPlaywright = ({ files, keepDb, grep }: Invocation): RunResult =>
   // rather than the spec. Reporting either as a plain failure would blame the
   // code under test, and reporting a skip as a pass would certify a criterion
   // that never executed. Both stop the gate loudly instead.
-  // UNCONDITIONAL, not just for `-g` runs. A whole spec file can be parked
-  // behind `test.skip` too, and gate-each-file plus every gate-order chain step
-  // run without a selector - so scoping this to `grep` left those gates printing
-  // PASS for a file that executed nothing. There is no false-positive path:
-  // Playwright omits zero counts from its summary, and "No tests found" on a
-  // no-selector run is already a failure that merely gets a truer label here.
+  // UNCONDITIONAL, not just for `-g` runs: a whole spec file can be parked behind
+  // `test.skip` too, and gate-each-file and gate-order run without a selector.
   const broken = instrumentError(output)
   if (broken) {
     throw new Error(
@@ -326,10 +299,8 @@ export type ListedSuite = {
  * tested without spawning Playwright (`tests/unit/gate-discovery.unit.spec.ts`).
  *
  * MUST RECURSE. A `test.describe` block becomes a CHILD suite, and a walk that
- * only reads `suites[].specs[]` silently returns 29 of the 30 tests today - it
- * drops the one inside z-meal-builder's `signed-out route` block. That failure
- * is invisible: the gate would simply check one test fewer and still exit 0.
- * The unit test is what stops the "obvious simplification" from reintroducing it.
+ * only reads `suites[].specs[]` silently drops every test inside one. That
+ * failure is invisible: the gate would check fewer tests and still exit 0.
  */
 export const collectTests = (suites: ListedSuite[]): DiscoveredTest[] => {
   const out: DiscoveredTest[] = []
@@ -477,19 +448,14 @@ export type Item = {
 /**
  * Pulls the actual failure out of a Playwright run's output.
  *
- * A plain tail does NOT work here, and the first version of this gate shipped
- * that mistake: both dev servers log through Playwright's `[WebServer]` prefix,
- * and a failing run can end with a pg connection object dumped over ~40 lines,
- * so the tail showed server noise and never the assertion. Those lines are
- * dropped first, and the lines that name a failure are preferred over whatever
- * happens to be last.
+ * A plain tail does NOT work: both dev servers log through Playwright's
+ * `[WebServer]` prefix, and a failing run can end with a long pg connection dump.
+ * Server lines are dropped first, and the lines that name a failure are preferred
+ * over whatever happens to be last.
  *
- * **A failure this gate raises ITSELF has to survive the same filter**, and the
- * AC 9 probe mismatch did not on its first run: every Playwright invocation in
- * the chain passed, the gate correctly reported FAIL, and the report showed only
- * green ticks with no reason anywhere. A gate that cannot say why it failed is
- * barely better than one that does not fail. Any message written into an item's
- * output therefore has to open its lines with a token this filter keeps, and
+ * **A failure this gate raises ITSELF has to survive the same filter.** Any
+ * message written into an item's output has to open its lines with a token this
+ * filter keeps, or the report shows FAIL over nothing but green ticks.
  * `tests/unit/gate-discovery.unit.spec.ts` pins that for the AC 9 message.
  */
 export const failureDetail = (output: string): string => {
@@ -507,12 +473,9 @@ export const failureDetail = (output: string): string => {
 }
 
 export const report = (gate: string, items: Item[]): never => {
-  // Zero items is a FAILURE, never a pass. A filter that matches nothing would
-  // otherwise print "0/0 passed" and exit 0, and the phase 2 and 3 criteria are
-  // written as "this gate filtered to X" - so one typo, or a base name that
-  // stops matching after the phase 3 rename, would certify an acceptance
-  // criterion that was never tested. Defence in depth: each gate also guards its
-  // own filter, and this catches any path that gets here empty regardless.
+  // Zero items is a FAILURE, never a pass. A filter with a typo would otherwise
+  // print "0/0 passed" and exit 0. Each gate also guards its own filter, and this
+  // catches any path that gets here empty regardless.
   if (items.length === 0) {
     console.error(
       `\n${gate}: NO ITEMS MATCHED. A gate that checks nothing is a failure, not a pass.`,

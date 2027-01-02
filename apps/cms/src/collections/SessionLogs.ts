@@ -1,14 +1,8 @@
 import { APIError, type CollectionConfig } from 'payload'
 
 import { isDateString, todayInHousehold } from '../lib/day'
-
-// A relationship value in hook data can be a plain id or a populated doc.
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
+import { householdTz } from '../lib/householdTz'
+import { idOf } from '../lib/idOf'
 
 // One logged workout session. `program` is required alongside `programDay`
 // because the A/C and B/D week programs share day templates verbatim, so the
@@ -41,12 +35,7 @@ export const SessionLogs: CollectionConfig = {
       // Create-only, so an own-only update can correct a mislogged date.
       async ({ data, operation, req }) => {
         if (operation === 'create' && data) {
-          const settings = await req.payload.findGlobal({
-            slug: 'household-settings',
-            depth: 0,
-            req,
-          })
-          data.date = todayInHousehold(settings.timezone ?? 'America/New_York')
+          data.date = todayInHousehold(await householdTz(req, { overrideAccess: true }))
         }
         return data
       },
@@ -66,12 +55,9 @@ export const SessionLogs: CollectionConfig = {
       // program and programDay travel together: a program session has both,
       // an ad-hoc cardio session has neither. One without the other is a
       // client bug (and would break the program-context guarantees).
-      async ({ data, originalDoc }) => {
+      async ({ data }) => {
         if (!data) return data
-        const program = 'program' in data ? idOf(data.program) : idOf(originalDoc?.program)
-        const programDay =
-          'programDay' in data ? idOf(data.programDay) : idOf(originalDoc?.programDay)
-        if ((program == null) !== (programDay == null)) {
+        if ((idOf(data.program) == null) !== (idOf(data.programDay) == null)) {
           throw new APIError(
             'program and programDay must be set together (or both omitted for an ad-hoc cardio session).',
             400,

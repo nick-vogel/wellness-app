@@ -1,7 +1,10 @@
-import { describeAmount, fromQty, supportsRealUnits, toQty, type Unit } from '@wellness/units'
+import { describeAmount, supportsRealUnits, toQty, type Unit } from '@wellness/units'
+
+import { convertUnit, type AmountValue } from '@/lib/amount'
 
 // One amount control for every entry point on the site (v2 AC 13, 14): the
-// row amount edit, the add dialog, and the combo override editor.
+// row amount edit and the add dialog. The combo override editor draws its own
+// inputs and shares the conversions.
 //
 // It does NOT convert on the way out. It hands the server { amount, unit } and
 // the server converts, so there is exactly one conversion at the write edge. The
@@ -12,58 +15,14 @@ import { describeAmount, fromQty, supportsRealUnits, toQty, type Unit } from '@w
 // picker at all, so grams cannot be entered for it and no weight is ever
 // fabricated.
 
-export type AmountValue = { amount: string; unit: Unit }
-
-/** The starting value for a control editing an existing row's quantity. */
-export const amountFromQty = (qty: number, gramsPerServing?: number | null): AmountValue =>
-  supportsRealUnits(gramsPerServing)
-    ? { amount: String(fromQty(qty, 'g', gramsPerServing)), unit: 'g' }
-    : { amount: String(qty), unit: 'servings' }
-
-/**
- * Switch units WITHOUT changing the real amount.
- *
- * Naively swapping the unit and keeping the number would silently rescale: 96 g
- * of a 48 g/serving food is 2 servings, but reading that same "96" as OUNCES is
- * 56.7 servings, a 28x error with nothing on screen to hint at it. So the value
- * is converted through the stored multiplier: 96 g becomes 3.4 oz, the same food.
- */
-export const convertUnit = (
-  value: AmountValue,
-  next: Unit,
-  gramsPerServing?: number | null,
-): AmountValue => {
-  const amount = Number(value.amount)
-  // Nothing usable to convert (empty, zero, junk): switch the label only. There
-  // is no amount to misread, so this cannot rescale anything.
-  if (!Number.isFinite(amount) || amount <= 0) return { ...value, unit: next }
-  try {
-    const qty = toQty(amount, value.unit, gramsPerServing)
-    const converted = fromQty(qty, next, gramsPerServing)
-    // A positive amount must never convert to nothing (a display rounding can
-    // swallow a value under ~0.15 g). REFUSE THE SWITCH ENTIRELY rather than
-    // keeping the number and swapping the unit under it: that is the exact
-    // reinterpretation bug this function exists to prevent, and doing it here
-    // would turn 0.1 g into 0.1 oz, a 28x jump.
-    if (!Number.isFinite(converted) || converted <= 0) return value
-    return { amount: String(converted), unit: next }
-  } catch {
-    return value
-  }
-}
-
 export function AmountField({
   value,
   onChange,
   gramsPerServing,
-  label = 'Amount',
-  autoFocus,
 }: {
   value: AmountValue
   onChange: (next: AmountValue) => void
   gramsPerServing?: number | null
-  label?: string
-  autoFocus?: boolean
 }) {
   const real = supportsRealUnits(gramsPerServing)
   const parsed = Number(value.amount)
@@ -84,7 +43,7 @@ export function AmountField({
   return (
     <div className="flex flex-col gap-1">
       <label className="text-sm font-medium text-neutral-700" htmlFor="amount-field">
-        {label}
+        Amount
       </label>
       <div className="flex gap-2">
         <input
@@ -94,7 +53,7 @@ export function AmountField({
           inputMode="decimal"
           min="0"
           step="any"
-          autoFocus={autoFocus}
+          autoFocus
           className="min-h-[44px] flex-1 rounded-lg border border-neutral-300 bg-white px-3 text-base"
           value={value.amount}
           onChange={(e) => onChange({ ...value, amount: e.target.value })}

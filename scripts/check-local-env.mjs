@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 // `pnpm env:check`, from the repo root: does the local env deliver what each app
-// expects? eng-pipeline#55. whole-christianity's `scripts/check-local-env.mjs` is
-// its twin, and Riverbed's is the original.
+// expects? eng-pipeline#55. Riverbed's `scripts/check-local-env.mjs` is the original.
 //
 // It audits what each app's `pnpm dev` would start from: this project's
 // `local.env` in the secrets repo (`~/.config/sops/envs/wellness/local.env`,
 // see `scripts/lib/with-env.mjs`) over the app's `.env`, or the app's `.env` alone
-// when there is no secrets repo. It asks three things, and prints names only,
+// when there is no secrets repo. It asks four things, and prints names only,
 // never a value:
 //
 //   1. Every name `apps/cms/.env.example` sets arrives, less the per-lane ones.
@@ -15,10 +14,6 @@
 //      the file would beat that shell in every lane.
 //   3. No value arrives wrapped in quotes, which SOPS keeps as part of the value.
 //   4. The SOPS file holds no name that no `.env.example` sets.
-//
-// Riverbed also checks that the lane derives its own database. A wellness lane
-// shares the dev database, and its e2e database is a shell value the wrapper
-// passes through untouched, so question 2 is the check that matters here.
 //
 // HOW IT KNOWS A NAME CAME FROM THE SOURCE. It runs itself once per app, inside
 // `sops exec-env` (or with the app's `.env` laid over), from an environment with

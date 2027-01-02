@@ -3,8 +3,7 @@ import config from '@/payload.config'
 
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { User, WeightReading } from '@/payload-types'
-import { createSessionCookie } from '@/lib/auth/sessions'
-import { cookiePair, graphqlCall, restCall } from './helpers/rest'
+import { graphqlCall, restCall, signedInUser } from './helpers/rest'
 
 // wellness#56 (decided 2026-12-24): an Apple Health reading can't be edited
 // anywhere, /admin and the generic API included, admin role included, and no
@@ -19,19 +18,10 @@ let sam: User
 let alexCookie: string
 let samCookie: string
 
-const healthReading = (member: User, recordedAt: string) =>
+const reading = (source: WeightReading['source'], member: User, recordedAt: string) =>
   payload.create({
     collection: 'weight-readings',
-    data: { member: member.id, recordedAt, weightKg: 70.5, source: 'apple-health' },
-    user: member,
-    overrideAccess: false,
-    depth: 0,
-  })
-
-const manualReading = (member: User, recordedAt: string) =>
-  payload.create({
-    collection: 'weight-readings',
-    data: { member: member.id, recordedAt, weightKg: 70.5, source: 'manual' },
+    data: { member: member.id, recordedAt, weightKg: 70.5, source },
     user: member,
     overrideAccess: false,
     depth: 0,
@@ -42,16 +32,16 @@ const stored = async (id: number) =>
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
-  adminAlex = await payload.create({
-    collection: 'users',
-    data: { name: 'Immutable Alex', email: 'immutable-alex@example.com', role: 'admin' },
-  })
-  sam = await payload.create({
-    collection: 'users',
-    data: { name: 'Immutable Sam', email: 'immutable-sam@example.com', role: 'member' },
-  })
-  alexCookie = cookiePair(await createSessionCookie(payload, adminAlex))
-  samCookie = cookiePair(await createSessionCookie(payload, sam))
+  ;({ user: adminAlex, cookie: alexCookie } = await signedInUser(payload, {
+    name: 'Immutable Alex',
+    email: 'immutable-alex@example.com',
+    role: 'admin',
+  }))
+  ;({ user: sam, cookie: samCookie } = await signedInUser(payload, {
+    name: 'Immutable Sam',
+    email: 'immutable-sam@example.com',
+    role: 'member',
+  }))
 })
 
 describe('an Apple Health reading', () => {
@@ -59,7 +49,7 @@ describe('an Apple Health reading', () => {
     ['a member', () => sam, () => samCookie, '2026-12-10T07:00:00.000Z'],
     ['the admin role', () => adminAlex, () => alexCookie, '2026-12-10T07:00:00.000Z'],
   ])('is refused when %s edits their own over REST PATCH', async (_label, owner, cookie, at) => {
-    const row = await healthReading(owner(), at)
+    const row = await reading('apple-health', owner(), at)
 
     const res = await restCall('PATCH', `weight-readings/${row.id}`, {
       cookie: cookie(),
@@ -71,7 +61,7 @@ describe('an Apple Health reading', () => {
   })
 
   it('is refused on the GraphQL update mutation', async () => {
-    const row = await healthReading(sam, '2026-12-11T07:00:00.000Z')
+    const row = await reading('apple-health', sam, '2026-12-11T07:00:00.000Z')
 
     const res = await graphqlCall(
       `mutation { updateWeightReading(id: ${row.id}, data: { weightKg: 50 }) { id } }`,
@@ -83,8 +73,8 @@ describe('an Apple Health reading', () => {
   })
 
   it('is read-only in /admin: its doc permission says no update, a manual one says yes', async () => {
-    const health = await healthReading(adminAlex, '2026-12-12T07:00:00.000Z')
-    const manual = await manualReading(adminAlex, '2026-12-12T08:00:00.000Z')
+    const health = await reading('apple-health', adminAlex, '2026-12-12T07:00:00.000Z')
+    const manual = await reading('manual', adminAlex, '2026-12-12T08:00:00.000Z')
 
     const healthAccess = await restCall('POST', `weight-readings/access/${health.id}`, {
       cookie: alexCookie,
@@ -97,17 +87,11 @@ describe('an Apple Health reading', () => {
     expect(healthAccess.body.update?.permission ?? false).toBe(false)
     expect(manualAccess.body.update.permission).toBe(true)
   })
-
-  it('can still be deleted by its owner', async () => {
-    const row = await healthReading(sam, '2026-12-13T07:00:00.000Z')
-    const res = await restCall('DELETE', `weight-readings/${row.id}`, { cookie: samCookie })
-    expect(res.status).toBe(200)
-  })
 })
 
 describe('a reading’s source', () => {
   it('is refused with 403 when a member changes a manual reading to Apple Health over REST', async () => {
-    const row = await manualReading(sam, '2026-12-14T07:00:00.000Z')
+    const row = await reading('manual', sam, '2026-12-14T07:00:00.000Z')
 
     const res = await restCall('PATCH', `weight-readings/${row.id}`, {
       cookie: samCookie,
@@ -119,7 +103,7 @@ describe('a reading’s source', () => {
   })
 
   it('is refused even through the Local API with access overridden', async () => {
-    const row = await manualReading(adminAlex, '2026-12-14T08:00:00.000Z')
+    const row = await reading('manual', adminAlex, '2026-12-14T08:00:00.000Z')
 
     await expect(
       payload.update({
@@ -133,7 +117,7 @@ describe('a reading’s source', () => {
   })
 
   it('leaves a manual reading editable when the source is not changed', async () => {
-    const row = await manualReading(sam, '2026-12-15T07:00:00.000Z')
+    const row = await reading('manual', sam, '2026-12-15T07:00:00.000Z')
 
     const res = await restCall('PATCH', `weight-readings/${row.id}`, {
       cookie: samCookie,

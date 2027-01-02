@@ -1,21 +1,27 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import type { Exercise, WeekProgram, WorkoutDayTemplate } from '@wellness/types'
 
+import { ErrorLine } from '@/components/ErrorLine'
+import { NavButton } from '@/components/NavButton'
 import { TimeFields } from '@/components/TimeFields'
 import { api } from '@/lib/api'
 import { humanDate } from '@/lib/dates'
+import { fetchHouseholdToday } from '@/lib/household'
 import {
-  cardioSummary,
   emptyDuration,
+  filledSets,
+  halfFilledSetError,
   lastLine,
   lastSessionFor,
-  nameOf,
+  newestSessionsPath,
   partsToSeconds,
+  sessionDetail,
   sessionTitle,
   type DurationParts,
-  type LastSession,
-  type LoggedSession,
+  type LastLookup,
+  type SessionSummary,
+  type SetInput,
 } from '@/lib/workouts'
 
 // Workout logging (spec Phase D): pick a program, pick its day, log actual
@@ -32,8 +38,6 @@ const asTemplate = (value: number | WorkoutDayTemplate): WorkoutDayTemplate | nu
 const asExercise = (value: number | Exercise): Exercise | null =>
   typeof value === 'object' ? value : null
 
-type SetInput = { reps: string; weight: string }
-
 export const Route = createFileRoute('/workouts')({
   component: WorkoutsView,
 })
@@ -41,36 +45,45 @@ export const Route = createFileRoute('/workouts')({
 function WorkoutsView() {
   const { me } = Route.useRouteContext()
   const [programs, setPrograms] = useState<WeekProgram[]>([])
-  const [logged, setLogged] = useState<LoggedSession[]>([])
+  const [logged, setLogged] = useState<SessionSummary[]>([])
+  const [loggedLoaded, setLoggedLoaded] = useState(false)
   // Quick cardio (2026-07-09): walk/run log distance + time, no program.
   const [cardioExercises, setCardioExercises] = useState<Exercise[]>([])
   const [cardioId, setCardioId] = useState<number | null>(null)
   const [cardioDistance, setCardioDistance] = useState('')
   const [cardioTime, setCardioTime] = useState<DurationParts>({ ...emptyDuration })
-  const [cardioLast, setCardioLast] = useState<LastSession | null | 'error' | undefined>(
-    undefined,
-  )
+  // The household's date, which "today" and "yesterday" compare with.
+  const [today, setToday] = useState<string | null>(null)
 
+  // An older answer never replaces a newer one that is already on screen.
+  const loggedSeq = useRef({ sent: 0, shown: 0 })
   const refetchLogged = useCallback(async () => {
-    const params = new URLSearchParams({ limit: '20', depth: '1', sort: '-date,-createdAt' })
-    params.set('where[member][equals]', String(me!.id))
-    const res = await api(`/session-logs?${params}`)
-    if (!res.ok) return
-    const data = (await res.json()) as { docs: LoggedSession[] }
+    const seq = ++loggedSeq.current.sent
+    const [res, householdToday] = await Promise.all([
+      api(newestSessionsPath(me!.id, 20)),
+      fetchHouseholdToday().catch(() => null),
+    ])
+    if (householdToday) setToday(householdToday)
+    if (!res.ok) throw new Error('could not load your logged sessions')
+    const data = (await res.json()) as { docs: SessionSummary[] }
+    if (seq < loggedSeq.current.shown) return
+    loggedSeq.current.shown = seq
     setLogged(data.docs)
+    setLoggedLoaded(true)
   }, [me])
 
   useEffect(() => {
-    void refetchLogged().catch(() => {})
+    refetchLogged().catch((e: Error) => setLoadError(e.message))
   }, [refetchLogged])
 
   const [programId, setProgramId] = useState<number | null>(null)
   const [dayId, setDayId] = useState<number | null>(null)
   const [sets, setSets] = useState<Record<number, SetInput[]>>({})
-  // undefined = loading, null = no history, 'error' = lookup failed (a
-  // transient failure must not read as "No prior session" mid-workout).
-  const [last, setLast] = useState<Record<number, LastSession | null | 'error'>>({})
-  const [error, setError] = useState<string | null>(null)
+  const [last, setLast] = useState<Record<number, LastLookup>>({})
+  const lastSeq = useRef(new Map<number, number>())
+  // A load error shows at the top, a form's own error beside its Save button.
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [error, setError] = useState<{ message: string; form: 'day' | 'cardio' } | null>(null)
   const [busy, setBusy] = useState(false)
   const [savedDate, setSavedDate] = useState<string | null>(null)
 
@@ -81,84 +94,114 @@ function WorkoutsView() {
         const data = (await res.json()) as { docs: WeekProgram[] }
         setPrograms(data.docs)
       })
-      .catch((e: Error) => setError(e.message))
+      .catch((e: Error) => setLoadError(e.message))
     api('/exercises?where[kind][equals]=cardio&limit=20&depth=0&sort=name')
       .then(async (res) => {
         if (!res.ok) throw new Error('could not load cardio exercises')
         const data = (await res.json()) as { docs: Exercise[] }
         setCardioExercises(data.docs)
       })
-      .catch(() => {})
+      .catch((e: Error) => setLoadError(e.message))
   }, [])
 
+  // Last-session lookups (AC 17), across all programs. Each answer lands under
+  // its own exercise, so a late one never shows for a day or an exercise picked
+  // since, and a failed one leaves the others alone.
+  const loadLast = (exerciseIds: number[]) => {
+    setLast((prev) => ({ ...prev, ...Object.fromEntries(exerciseIds.map((id) => [id, undefined])) }))
+    for (const id of exerciseIds) {
+      const seq = (lastSeq.current.get(id) ?? 0) + 1
+      lastSeq.current.set(id, seq)
+      void lastSessionFor(me!.id, id)
+        .catch(() => 'error' as const)
+        .then((found) => {
+          if (lastSeq.current.get(id) === seq) setLast((prev) => ({ ...prev, [id]: found }))
+        })
+    }
+    void fetchHouseholdToday()
+      .then((householdToday) => householdToday && setToday(householdToday))
+      .catch(() => {})
+  }
+
+  const postSession = async (body: Record<string, unknown>) => {
+    const noAnswer = async (): Promise<never> => {
+      // The cms may still be storing it, and the list would load without it.
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      const reloaded = await refetchLogged().then(
+        () => true,
+        () => false,
+      )
+      throw new Error(
+        reloaded
+          ? 'No answer came back, so this may be saved. Check Logged sessions before you save again.'
+          : 'No answer came back, so this may be saved. Reload the page to check before you save again.',
+      )
+    }
+    const res = await api('/session-logs?depth=0', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).catch(noAnswer)
+    // Not the cms's own answer: a proxy in front of it, which cannot know what was stored.
+    if (res.status >= 502) return noAnswer()
+    if (!res.ok) throw new Error('could not save the session')
+    return (await res.json().catch(noAnswer)) as { doc: { date: string } }
+  }
+
+  const clearFormError = (form: 'day' | 'cardio') =>
+    setError((prev) => (prev?.form === form ? null : prev))
+
   const pickCardio = (exercise: Exercise) => {
+    clearFormError('cardio')
     setCardioId(exercise.id)
     setSavedDate(null)
-    setCardioLast(undefined)
-    void lastSessionFor(me!.id, exercise.id)
-      .then(setCardioLast)
-      .catch(() => setCardioLast('error'))
+    loadLast([exercise.id])
   }
 
   const saveCardio = async () => {
     if (cardioId === null) return
     const seconds = partsToSeconds(cardioTime)
     if (cardioDistance === '' && seconds === null) {
-      setError('Enter a distance or a time first.')
+      setError({ message: 'Enter a distance or a time first.', form: 'cardio' })
       return
     }
     setBusy(true)
+    setLoadError(null)
     setError(null)
     try {
-      const res = await api('/session-logs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          member: me!.id,
-          entries: [
-            {
-              exercise: cardioId,
-              ...(cardioDistance !== '' ? { distance: Number(cardioDistance) } : {}),
-              ...(seconds !== null ? { durationSeconds: seconds } : {}),
-            },
-          ],
-        }),
+      const created = await postSession({
+        member: me!.id,
+        entries: [
+          {
+            exercise: cardioId,
+            ...(cardioDistance !== '' ? { distance: Number(cardioDistance) } : {}),
+            ...(seconds !== null ? { durationSeconds: seconds } : {}),
+          },
+        ],
       })
-      if (!res.ok) throw new Error('could not save the session')
-      const created = (await res.json()) as { doc: { date: string } }
       setSavedDate(created.doc.date)
+      // A new session is always dated the household's today.
+      setToday(created.doc.date)
       setCardioId(null)
       setCardioDistance('')
       setCardioTime({ ...emptyDuration })
       void refetchLogged().catch(() => {})
     } catch (e) {
-      setError((e as Error).message)
+      setError({ message: (e as Error).message, form: 'cardio' })
     } finally {
       setBusy(false)
     }
   }
 
-  const program = useMemo(
-    () => programs.find((p) => p.id === programId) ?? null,
-    [programs, programId],
-  )
-  const day = useMemo(() => {
-    if (!program || dayId === null) return null
-    return (
-      (program.days ?? [])
-        .map((row) => asTemplate(row.day))
-        .find((template) => template?.id === dayId) ?? null
-    )
-  }, [program, dayId])
-
-  const exercises = useMemo(() => {
-    if (!day) return []
-    return (day.exercises ?? [])
-      .map((row) => asExercise(row.exercise))
-      .filter((exercise): exercise is Exercise => exercise !== null)
-  }, [day])
+  const program = programs.find((p) => p.id === programId) ?? null
+  const day =
+    (program?.days ?? []).map((row) => asTemplate(row.day)).find((d) => d?.id === dayId) ?? null
+  const exercises = (day?.exercises ?? [])
+    .map((row) => asExercise(row.exercise))
+    .filter((exercise): exercise is Exercise => exercise !== null)
 
   const pickDay = (template: WorkoutDayTemplate) => {
+    clearFormError('day')
     setDayId(template.id)
     setSavedDate(null)
     // Pre-size every exercise to the program's expected set count.
@@ -173,19 +216,7 @@ function WorkoutsView() {
       }
     }
     setSets(preset)
-    // Last-session lookups (AC 17), one per exercise, across all programs;
-    // a failed lookup marks that exercise 'error' rather than stranding the
-    // whole batch on the loading state.
-    setLast({})
-    void Promise.all(
-      exerciseIds.map(async (id) => {
-        try {
-          return [id, await lastSessionFor(me!.id, id)] as const
-        } catch {
-          return [id, 'error'] as const
-        }
-      }),
-    ).then((pairs) => setLast(Object.fromEntries(pairs)))
+    loadLast(exerciseIds)
   }
 
   const setField = (exerciseId: number, index: number, field: keyof SetInput, value: string) => {
@@ -206,37 +237,39 @@ function WorkoutsView() {
 
   const submit = async () => {
     if (!program || !day) return
+    for (const exercise of exercises) {
+      const halfFilled = halfFilledSetError(exercise.name, sets[exercise.id] ?? [])
+      if (halfFilled) {
+        setError({ message: halfFilled, form: 'day' })
+        return
+      }
+    }
     const entries = exercises.flatMap((exercise) => {
-      const filled = (sets[exercise.id] ?? [])
-        .filter((set) => set.reps !== '' && set.weight !== '')
-        .map((set) => ({ reps: Number(set.reps), weight: Number(set.weight) }))
+      const filled = filledSets(sets[exercise.id] ?? [])
       return filled.length > 0 ? [{ exercise: exercise.id, sets: filled }] : []
     })
     if (entries.length === 0) {
-      setError('Enter reps and weight for at least one set first.')
+      setError({ message: 'Enter reps and weight for at least one set first.', form: 'day' })
       return
     }
     setBusy(true)
+    setLoadError(null)
     setError(null)
     try {
-      const res = await api('/session-logs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          member: me!.id,
-          program: program.id,
-          programDay: day.id,
-          entries,
-        }),
+      const created = await postSession({
+        member: me!.id,
+        program: program.id,
+        programDay: day.id,
+        entries,
       })
-      if (!res.ok) throw new Error('could not save the session')
-      const created = (await res.json()) as { doc: { date: string } }
       setSavedDate(created.doc.date)
+      // A new session is always dated the household's today.
+      setToday(created.doc.date)
       setDayId(null)
       setSets({})
       void refetchLogged().catch(() => {})
     } catch (e) {
-      setError((e as Error).message)
+      setError({ message: (e as Error).message, form: 'day' })
     } finally {
       setBusy(false)
     }
@@ -251,24 +284,9 @@ function WorkoutsView() {
             {me?.name ? <span className="text-sm text-neutral-600">{me.name}</span> : null}
           </div>
           <nav className="flex items-center gap-2">
-            <Link
-              to="/"
-              className="inline-flex min-h-[44px] min-w-[44px] flex-1 items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-            >
-              Today
-            </Link>
-            <Link
-              to="/weight"
-              className="inline-flex min-h-[44px] min-w-[44px] flex-1 items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-            >
-              Weight
-            </Link>
-            <Link
-              to="/account"
-              className="inline-flex min-h-[44px] min-w-[44px] flex-1 items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-            >
-              Account
-            </Link>
+            <NavButton to="/" className="flex-1 px-3">Today</NavButton>
+            <NavButton to="/weight" className="flex-1 px-3">Weight</NavButton>
+            <NavButton to="/account" className="flex-1 px-3">Account</NavButton>
           </nav>
         </header>
       ) : (
@@ -276,28 +294,20 @@ function WorkoutsView() {
           <h1 className="text-xl font-bold text-indigo-900">Workouts</h1>
           <nav className="flex items-center gap-3">
             {me?.name ? <span className="text-sm text-neutral-600">{me.name}</span> : null}
-            <Link to="/" className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800">
-              Today
-            </Link>
-            <Link to="/account" className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800">
-              Account
-            </Link>
+            <NavButton to="/">Today</NavButton>
+            <NavButton to="/account">Account</NavButton>
           </nav>
         </header>
       )}
 
-      {error ? (
-        <p role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm">
-          {error}
-        </p>
-      ) : null}
+      {loadError ? <ErrorLine message={loadError} /> : null}
 
       {savedDate ? (
         <section
           role="status"
           className="rounded-lg border border-indigo-300 bg-indigo-100 p-4 text-sm"
         >
-          <p className="font-medium">Session logged for {humanDate(savedDate)}.</p>
+          <p className="font-medium">Session logged for {humanDate(savedDate, today)}.</p>
           <button
             type="button"
             className="mt-2 inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
@@ -317,6 +327,7 @@ function WorkoutsView() {
             <button
               key={option.id}
               type="button"
+              disabled={busy}
               onClick={() => {
                 setProgramId(option.id)
                 setDayId(null)
@@ -337,7 +348,7 @@ function WorkoutsView() {
               ) : null}
             </button>
           ))}
-          {programs.length === 0 && !error ? (
+          {programs.length === 0 && !loadError ? (
             <p className="text-sm text-neutral-500">Loading programs…</p>
           ) : null}
         </div>
@@ -356,6 +367,7 @@ function WorkoutsView() {
                 <button
                   key={row.id ?? template.id}
                   type="button"
+                  disabled={busy}
                   onClick={() => pickDay(template)}
                   className={`min-h-[44px] rounded-lg border px-4 py-2 text-left text-base ${
                     dayId === template.id
@@ -381,7 +393,7 @@ function WorkoutsView() {
             {exercises.map((exercise) => (
               <fieldset key={exercise.id} className="rounded-lg border border-indigo-200 bg-indigo-50 p-3">
                 <legend className="rounded bg-indigo-50 px-2 text-base font-medium shadow-sm">{exercise.name}</legend>
-                <p className="mb-2 text-sm text-neutral-500">{lastLine(last[exercise.id])}</p>
+                <p className="mb-2 text-sm text-neutral-500">{lastLine(last[exercise.id], today)}</p>
                 <div className="flex flex-col gap-2">
                   {(sets[exercise.id] ?? []).map((set, index) => (
                     <div key={index} className="flex items-center gap-2">
@@ -394,6 +406,7 @@ function WorkoutsView() {
                           inputMode="numeric"
                           min={0}
                           value={set.reps}
+                          disabled={busy}
                           onChange={(e) => setField(exercise.id, index, 'reps', e.target.value)}
                           className="min-h-[44px] w-full rounded-lg border border-neutral-300 bg-white px-2"
                         />
@@ -406,6 +419,7 @@ function WorkoutsView() {
                           inputMode="decimal"
                           min={0}
                           value={set.weight}
+                          disabled={busy}
                           onChange={(e) => setField(exercise.id, index, 'weight', e.target.value)}
                           className="min-h-[44px] w-full rounded-lg border border-neutral-300 bg-white px-2"
                         />
@@ -414,6 +428,7 @@ function WorkoutsView() {
                   ))}
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => addSet(exercise.id)}
                     className="self-start inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
                   >
@@ -423,6 +438,11 @@ function WorkoutsView() {
               </fieldset>
             ))}
           </div>
+          {error?.form === 'day' ? (
+            <div className="mt-4">
+              <ErrorLine message={error.message} />
+            </div>
+          ) : null}
           <button
             type="button"
             disabled={busy}
@@ -444,6 +464,7 @@ function WorkoutsView() {
               <button
                 key={exercise.id}
                 type="button"
+                disabled={busy}
                 onClick={() => pickCardio(exercise)}
                 className={`min-h-[44px] flex-1 rounded-lg border px-4 py-2 text-base ${
                   cardioId === exercise.id
@@ -457,7 +478,7 @@ function WorkoutsView() {
           </div>
           {cardioId !== null ? (
             <div className="mt-3 rounded-lg border border-indigo-200 bg-indigo-50 p-3">
-              <p className="mb-2 text-sm text-neutral-500">{lastLine(cardioLast)}</p>
+              <p className="mb-2 text-sm text-neutral-500">{lastLine(last[cardioId], today)}</p>
               <div className="flex items-end gap-2">
                 <label className="flex flex-1 flex-col gap-1 text-sm">
                   Distance (mi)
@@ -467,11 +488,12 @@ function WorkoutsView() {
                     min={0}
                     step="any"
                     value={cardioDistance}
+                    disabled={busy}
                     onChange={(e) => setCardioDistance(e.target.value)}
                     className="min-h-[44px] w-full rounded-lg border border-neutral-300 bg-white px-2"
                   />
                 </label>
-                <TimeFields value={cardioTime} onChange={setCardioTime} />
+                <TimeFields value={cardioTime} disabled={busy} onChange={setCardioTime} />
                 <button
                   type="button"
                   disabled={busy}
@@ -481,16 +503,24 @@ function WorkoutsView() {
                   {busy ? 'Saving…' : 'Save'}
                 </button>
               </div>
+              {error?.form === 'cardio' ? (
+                <div className="mt-2">
+                  <ErrorLine message={error.message} />
+                </div>
+              ) : null}
             </div>
           ) : null}
         </section>
       ) : null}
 
-      {logged.length > 0 ? (
+      {loggedLoaded ? (
         <section aria-labelledby="logged-h">
           <h2 id="logged-h" className="mb-3 text-lg font-semibold">
             Logged sessions
           </h2>
+          {logged.length === 0 ? (
+            <p className="text-sm text-neutral-500">No sessions logged yet.</p>
+          ) : null}
           <ul className="flex flex-col gap-2">
             {logged.map((session) => (
               <li key={session.id}>
@@ -500,13 +530,10 @@ function WorkoutsView() {
                   className="flex min-h-[44px] w-full items-center justify-between rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-left text-base"
                 >
                   <span>
-                    <span className="capitalize">{humanDate(session.date)}</span>
+                    <span className="capitalize">{humanDate(session.date, today)}</span>
                     {': '}
                     {sessionTitle(session)}
-                    <span className="ml-2 text-sm text-neutral-500">
-                      {nameOf(session.program, '') ||
-                        (session.entries?.[0] ? (cardioSummary(session.entries[0]) ?? '') : '')}
-                    </span>
+                    <span className="ml-2 text-sm text-neutral-500">{sessionDetail(session)}</span>
                   </span>
                   <span className="text-sm font-medium text-indigo-800">View</span>
                 </Link>

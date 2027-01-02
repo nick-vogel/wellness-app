@@ -1,4 +1,10 @@
-import { APIError, type CollectionConfig, type Where } from 'payload'
+import {
+  APIError,
+  type CollectionConfig,
+  type NumberFieldSingleValidation,
+  type Where,
+} from 'payload'
+import { number } from 'payload/shared'
 
 import {
   MAX_ACTIVE_ENERGY_KCAL,
@@ -6,13 +12,14 @@ import {
   isCalendarDateString,
   parseTimeZone,
 } from '../lib/healthSync'
+import { idOf } from '../lib/idOf'
 
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
+// Payload 3.97.0's number() lets NaN and `true` past min and max. A custom
+// validate replaces it, so this calls it for those two limits.
+const numberThat =
+  (isValid: (value: unknown) => boolean, message: string): NumberFieldSingleValidation =>
+  (value, options) =>
+    value == null || isValid(value) ? number(value, options) : message
 
 const ownRows = ({ req }: { req: { user?: { id: string | number } | null } }): Where | false =>
   req.user ? { member: { equals: req.user.id } } : false
@@ -55,59 +62,33 @@ export const DailyHealthTotals: CollectionConfig = {
       },
     ],
     beforeValidate: [
-      async ({ data, originalDoc, req }) => {
+      async ({ data, operation, originalDoc, req }) => {
         if (!data) return data
 
-        const date = data.date === undefined ? originalDoc?.date : data.date
+        const { date, timeZone, activeEnergyKcal, steps } = data
         if (date !== undefined && !isCalendarDateString(date)) {
           throw new APIError('date must be a real YYYY-MM-DD calendar date.', 400)
         }
 
-        const timeZone = data.timeZone === undefined ? originalDoc?.timeZone : data.timeZone
         if (timeZone !== undefined && !parseTimeZone(timeZone)) {
           throw new APIError('timeZone must be a valid IANA time zone name.', 400)
         }
 
-        const activeEnergyKcal =
-          data.activeEnergyKcal === undefined
-            ? originalDoc?.activeEnergyKcal
-            : data.activeEnergyKcal
-        if (
-          activeEnergyKcal !== undefined &&
-          activeEnergyKcal !== null &&
-          (typeof activeEnergyKcal !== 'number' ||
-            !Number.isFinite(activeEnergyKcal) ||
-            activeEnergyKcal < 0 ||
-            activeEnergyKcal > MAX_ACTIVE_ENERGY_KCAL)
-        ) {
-          throw new APIError(
-            `activeEnergyKcal must be a number between 0 and ${MAX_ACTIVE_ENERGY_KCAL}.`,
-            400,
-          )
-        }
-
-        const steps = data.steps === undefined ? originalDoc?.steps : data.steps
-        if (
-          steps !== undefined &&
-          steps !== null &&
-          (typeof steps !== 'number' ||
-            !Number.isFinite(steps) ||
-            !Number.isInteger(steps) ||
-            steps < 0 ||
-            steps > MAX_DAILY_STEPS)
-        ) {
-          throw new APIError(`steps must be an integer between 0 and ${MAX_DAILY_STEPS}.`, 400)
-        }
-
-        if (
-          (activeEnergyKcal === undefined || activeEnergyKcal === null) &&
-          (steps === undefined || steps === null)
-        ) {
+        if (activeEnergyKcal == null && steps == null) {
           throw new APIError('Provide at least one of activeEnergyKcal or steps.', 400)
         }
 
         const member = idOf(data.member) ?? idOf(originalDoc?.member)
-        if (member === undefined || typeof date !== 'string') return data
+        if (member == null || typeof date !== 'string') return data
+        // A row that keeps its identity is already the only one with it. Payload
+        // duplicates a row as a create with originalDoc set, so that still looks.
+        if (
+          operation === 'update' &&
+          String(member) === String(idOf(originalDoc?.member)) &&
+          date === originalDoc?.date
+        ) {
+          return data
+        }
 
         const existing = await req.payload.find({
           collection: 'daily-health-totals',
@@ -119,6 +100,7 @@ export const DailyHealthTotals: CollectionConfig = {
             ],
           },
           limit: 1,
+          pagination: false,
           depth: 0,
           req,
           overrideAccess: !req.user,
@@ -153,6 +135,7 @@ export const DailyHealthTotals: CollectionConfig = {
       type: 'number',
       min: 0,
       max: MAX_ACTIVE_ENERGY_KCAL,
+      validate: numberThat(Number.isFinite, 'Must be a number.'),
       label: 'Active Energy (kcal)',
     },
     {
@@ -160,6 +143,7 @@ export const DailyHealthTotals: CollectionConfig = {
       type: 'number',
       min: 0,
       max: MAX_DAILY_STEPS,
+      validate: numberThat(Number.isInteger, 'Must be a whole number.'),
       label: 'Steps',
     },
     {

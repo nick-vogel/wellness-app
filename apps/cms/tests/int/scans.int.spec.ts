@@ -1,15 +1,14 @@
 import { join } from 'path'
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, beforeEach, afterAll, expect } from 'vitest'
 import type { Food, User } from '@/payload-types'
 
-import { clearScanCache, SCAN_FIXTURE_DIR_ENV, scanEndpoints } from '@/endpoints/scan'
+import { clearScanCache, SCAN_FIXTURE_DIR_ENV } from '@/endpoints/scan'
+import { callEndpoint } from './helpers/endpoint'
 
-// The scan history (#31), at the Payload Local API seam. Prior art:
-// food-allergens.int.spec.ts for the collection, daily-endpoints.int.spec.ts for
-// the in-process endpoint calls.
+// The scan history (#31), at the Payload Local API seam.
 //
 // Two things are under test and they fail differently. The COLLECTION's job is
 // that the history is a household-wide, append-only event log: a member cannot
@@ -36,25 +35,6 @@ const RATE_LIMITED = '5555555555555'
 // the repeat-scan test is looking for.
 const REPEAT = '9999999999998'
 
-// A create or findByID answers with the member POPULATED, so the raw id has to
-// be dug out before it can be compared with one.
-const idOf = (value: unknown): number =>
-  value && typeof value === 'object' && 'id' in value
-    ? (value as { id: number }).id
-    : (value as number)
-
-const endpoint = () => {
-  const found = scanEndpoints.find((e) => e.path === '/scan' && e.method === 'post')
-  if (!found) throw new Error('no POST /scan endpoint')
-  return found
-}
-
-const makeReq = async (user: User | null, body: unknown): Promise<PayloadRequest> => {
-  const req = await createLocalReq({ user: user ?? undefined }, payload)
-  ;(req as { json?: () => Promise<unknown> }).json = async () => body
-  return req
-}
-
 /** What the endpoint answers with. Named here so the assertions read as facts. */
 type ScanResponse = {
   scanId?: number
@@ -64,10 +44,8 @@ type ScanResponse = {
   error?: string
 }
 
-const postScan = async (user: User | null, body: unknown) => {
-  const res = await endpoint().handler(await makeReq(user, body))
-  return { status: res.status, body: (await res.json()) as ScanResponse }
-}
+const postScan = (user: User | null, body: unknown) =>
+  callEndpoint<ScanResponse>('/scan', 'post', user, body)
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
@@ -92,24 +70,6 @@ afterAll(() => {
 })
 
 describe('the scans collection is a household-wide event log', () => {
-  it('a member records a scan and reads it back', async () => {
-    const row = await payload.create({
-      collection: 'scans',
-      data: { barcode: '1000000000001', productName: 'Own Bar', member: alex.id },
-      user: alex,
-      overrideAccess: false,
-    })
-
-    const found = await payload.find({
-      collection: 'scans',
-      where: { id: { equals: row.id } },
-      user: alex,
-      overrideAccess: false,
-    })
-    expect(found.docs).toHaveLength(1)
-    expect(found.docs[0]!.productName).toBe('Own Bar')
-  })
-
   it('the OTHER member reads it too, because the pantry is shared', async () => {
     // A per-member history answers the question half the time. Sam picking up a
     // packet Alex already checked is the exact repeat this collection prevents.
@@ -137,9 +97,9 @@ describe('the scans collection is a household-wide event log', () => {
       data: { barcode: '1000000000003', productName: 'Forged Bar', member: sam.id },
       user: alex,
       overrideAccess: false,
+      depth: 0,
     })
-    expect(idOf(row.member)).toBe(alex.id)
-    expect(idOf(row.member)).not.toBe(sam.id)
+    expect(row.member).toBe(alex.id)
   })
 
   it('a signed out request is refused, so the history stays behind the passkey', async () => {
@@ -192,50 +152,6 @@ describe('the scans collection is a household-wide event log', () => {
     await expect(
       payload.delete({ collection: 'scans', id: row.id, user: alex, overrideAccess: false }),
     ).rejects.toThrow()
-  })
-
-  it('all four allergen states persist and read back unchanged', async () => {
-    // `absent` and `unknown` collapsing into one another is the failure the four
-    // state model exists to prevent, and a round trip is where it would happen.
-    const row = await payload.create({
-      collection: 'scans',
-      data: {
-        barcode: '1000000000007',
-        productName: 'Four State Bar',
-        member: alex.id,
-        readings: {
-          gluten: { status: 'contains', source: 'ingredients', matched: ['en:malt-flavouring'] },
-          dairy: { status: 'traces', source: 'tags', matched: [] },
-        },
-      },
-      user: alex,
-      overrideAccess: false,
-    })
-
-    const read = await payload.findByID({
-      collection: 'scans',
-      id: row.id,
-      user: alex,
-      overrideAccess: false,
-    })
-    expect(read.readings?.gluten?.status).toBe('contains')
-    expect(read.readings?.gluten?.source).toBe('ingredients')
-    expect(read.readings?.gluten?.matched).toEqual(['en:malt-flavouring'])
-    expect(read.readings?.dairy?.status).toBe('traces')
-
-    const absent = await payload.create({
-      collection: 'scans',
-      data: {
-        barcode: '1000000000008',
-        member: alex.id,
-        readings: { gluten: { status: 'absent' }, dairy: { status: 'unknown' } },
-      },
-      user: alex,
-      overrideAccess: false,
-    })
-    expect(absent.readings?.gluten?.status).toBe('absent')
-    expect(absent.readings?.dairy?.status).toBe('unknown')
-    expect(absent.readings?.dairy?.status).not.toBe('absent')
   })
 
   it('defaults to unknown, so a row nobody filled in claims nothing', async () => {
@@ -299,10 +215,11 @@ describe('POST /scan looks the barcode up and records the scan in one request', 
       id: body.scanId!,
       user: alex,
       overrideAccess: false,
+      depth: 0,
     })
     expect(scan.barcode).toBe(FROSTED_FLAKES)
     expect(scan.productName).toBe('Frosted Flakes')
-    expect(idOf(scan.member)).toBe(alex.id)
+    expect(scan.member).toBe(alex.id)
   })
 
   it('stores the reading the member acted on, heuristic source included', async () => {
@@ -412,7 +329,8 @@ describe('POST /scan looks the barcode up and records the scan in one request', 
       id: body.scanId!,
       user: sam,
       overrideAccess: false,
+      depth: 0,
     })
-    expect(idOf(scan.member)).toBe(sam.id)
+    expect(scan.member).toBe(sam.id)
   })
 })

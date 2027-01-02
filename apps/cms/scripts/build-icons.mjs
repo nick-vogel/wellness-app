@@ -6,19 +6,10 @@
 // needs real PNGs (iOS ignores an SVG for a home-screen icon), and generating
 // them per deploy would put a browser download on the critical path.
 //
-// IT LIVES IN THE CMS and writes across into the site, for one blunt reason:
-// chromium is already a cms devDependency for the e2e suite. Adding
-// @playwright/test to apps/site instead would land it in the SITE's lockfile,
-// and the site's production image installs from that lockfile - a browser
-// toolchain shipped into a container to serve four PNGs generated months
-// earlier. The two apps install separately here (each keeps its own lockfile
-// and CI runs `pnpm install --frozen-lockfile` per app), so a dev-only tool has
-// to be parked in whichever app already pays for it.
-//
-// The alternatives all wanted a system package: macOS ships no ImageMagick and
-// no rsvg-convert, and `sips` cannot read SVG at all.
+// It lives in the cms because Chromium is already a dev dependency here, and
+// the site's image installs from the site's own lockfile.
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -59,10 +50,7 @@ try {
       deviceScaleFactor: 1,
     })
 
-    // `background: transparent` on the page would let the mask show through if a
-    // source ever stopped being full bleed. Nothing should rely on that, but a
-    // transparent apple-touch-icon is exactly the bug this script is fixing, so
-    // the page is explicitly opaque and any hole would be visible in review.
+    // iOS needs an opaque icon, so the page has a solid background.
     await page.setContent(
       `<!doctype html><style>
          html,body{margin:0;padding:0;background:#4f46e5}
@@ -70,8 +58,7 @@ try {
        </style>${svg}`,
     )
 
-    const png = await page.screenshot({ omitBackground: false })
-    await mkdir(outputDir, { recursive: true })
+    const png = await page.screenshot()
     await writeFile(join(outputDir, output), png)
     await page.close()
 

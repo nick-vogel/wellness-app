@@ -1,13 +1,7 @@
 // The "is what I hold an answer to what is on screen NOW?" decision, pure and in
-// one place, so no component answers it with a synchronous clear inside an
-// effect again (issue #28).
-//
-// The pattern this replaces: every fetching admin component used to drop its
-// state at the top of the effect, so that "in hand" and "current" could never
-// disagree. That clear is what `react-hooks/set-state-in-effect` flags, and it
-// was load bearing, so the rule was downgraded rather than obeyed. Holding the
-// KEY the data answers, next to the data, makes the same guarantee by
-// comparison at render time instead of by mutation inside an effect.
+// one place. Data is held with the KEY it answers, so the check is a comparison
+// at render time. Clearing state at the top of an effect instead is what
+// `react-hooks/set-state-in-effect` flags.
 //
 // The failure is keyed too, and that is not decoration. A boolean flag has to be
 // cleared by hand when the request set empties, or the panel stays stuck on

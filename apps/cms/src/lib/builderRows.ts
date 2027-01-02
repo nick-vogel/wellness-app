@@ -1,4 +1,4 @@
-// Pure row-state operations for the meal-builder grid (Phase 1, Step 2).
+// Pure row-state operations for the meal-builder grid.
 //
 // The grid holds an ORDERED list of rows; order is what the admin sees and what
 // gets saved, so it is data, not a render detail. These functions are pure and
@@ -19,7 +19,13 @@ export type BuilderRow = {
   foodId?: string
   /** Serving multiplier; undefined until a quantity is entered. */
   qty?: number
+  /** A food was picked here and then cleared, so a save must not drop the row without asking. */
+  foodCleared?: boolean
 }
+
+/** Rows that arrive with data only, such as copied ones, each given an identity of its own. */
+export const toBuilderRows = (rows: readonly Omit<BuilderRow, 'key'>[]): BuilderRow[] =>
+  rows.map((row) => ({ ...row, key: crypto.randomUUID() }))
 
 /** Append a row. Never mutates the input array. */
 export const addRow = (rows: readonly BuilderRow[], row: BuilderRow): BuilderRow[] => [
@@ -37,6 +43,18 @@ export const updateRow = (
   key: string,
   patch: Partial<Omit<BuilderRow, 'key'>>,
 ): BuilderRow[] => rows.map((row) => (row.key === key ? { ...row, ...patch } : row))
+
+/** Give one row this food, or clear the one it has. */
+export const setRowFood = (
+  rows: readonly BuilderRow[],
+  key: string,
+  foodId: string | undefined,
+): BuilderRow[] =>
+  rows.map((row) =>
+    row.key === key
+      ? { ...row, foodId, foodCleared: !foodId && Boolean(row.foodId || row.foodCleared) }
+      : row,
+  )
 
 /**
  * Move the row with `key` by `delta` positions (negative = up, positive =
@@ -57,27 +75,21 @@ export const moveRow = (rows: readonly BuilderRow[], key: string, delta: number)
 
 /**
  * Collapse the rows named in `keysToCollapse` into a single `comboRow`, placed
- * at the position of the TOPMOST collapsed row (so the new combo lands where the
- * first source row was, and the caller sets its meal slot from that same row).
+ * at the position and in the meal slot of the TOPMOST collapsed row.
  * Every non-collapsed row passes through unchanged, by identity and in order.
- *
- * Used by the Phase 2 "replace the selected rows with this combo" flow. Pure and
- * key-based so a unit test can pin it: the collapse must never lose or duplicate
- * a non-collapsed row, and a caller that forgets to clear selection separately is
- * a component-level bug, not a data-loss one. If no key matches, returns a copy
- * unchanged (nothing to collapse).
+ * If no key matches, returns a copy unchanged.
  */
 export const collapseRows = (
   rows: readonly BuilderRow[],
   keysToCollapse: readonly string[],
-  comboRow: BuilderRow,
+  comboRow: Omit<BuilderRow, 'mealSlot'>,
 ): BuilderRow[] => {
   const keySet = new Set(keysToCollapse)
   const topIndex = rows.findIndex((row) => keySet.has(row.key))
   if (topIndex === -1) return [...rows]
   const result: BuilderRow[] = []
   rows.forEach((row, index) => {
-    if (index === topIndex) result.push(comboRow)
+    if (index === topIndex) result.push({ ...comboRow, mealSlot: row.mealSlot })
     if (!keySet.has(row.key)) result.push(row)
   })
   return result

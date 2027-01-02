@@ -48,7 +48,7 @@ func classify(
     case 200:
         guard
             let decoded = try? JSONDecoder().decode(IngestResponseBody.self, from: body),
-            let syncedAt = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(decoded.syncedAt),
+            let syncedAt = IngestResponseBody.date(decoded.syncedAt),
             decoded.weights.received == sentWeights,
             decoded.weights.results.count == sentWeights,
             decoded.dailyTotals.received == sentDailyTotals,
@@ -59,15 +59,8 @@ func classify(
         return .success(IngestSummary(
             syncedAt: syncedAt,
             received: weights.received,
-            created: weights.created,
-            updated: weights.updated,
-            unchanged: weights.unchanged,
-            deleted: weights.deleted,
             rejected: weights.rejected,
             dailyTotalsReceived: daily.received,
-            dailyTotalsCreated: daily.created,
-            dailyTotalsUpdated: daily.updated,
-            dailyTotalsUnchanged: daily.unchanged,
             dailyTotalsRejected: daily.rejected
         ))
     case 401:

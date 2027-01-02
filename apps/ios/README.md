@@ -1,21 +1,35 @@
 # Wellness for iPhone
 
 The iPhone app. It shows the Wellness site in a web view, reads Apple Health and
-posts to the cms ingest, `POST /api/health-sync/ingest`. The contract is
-`docs/specs/health-sync-api.md` and the reasoning is ADR 0002 and ADR 0003. How
-to build and test it is in the repo's `CLAUDE.md`, under "iOS app".
+posts to the cms ingest, `POST /api/health-sync/ingest`. The cms side of that is
+`apps/cms/src/endpoints/healthSync.ts`, and the reasoning is ADR 0002 and
+ADR 0003 in `docs/adr`.
 
 The target and folder keep the name WellnessSync, from when the app only synced.
 
 ## Your team, bundle ID and domain
 
-`Config/Wellness.xcconfig` holds the three settings that make a build yours:
-`DEVELOPMENT_TEAM`, `WELLNESS_BUNDLE_ID` and `WELLNESS_DOMAIN`. The project
+Three settings make a build yours: `DEVELOPMENT_TEAM`, `WELLNESS_BUNDLE_ID` and
+`WELLNESS_DOMAIN`. `Config/Wellness.xcconfig` holds placeholders. Put yours in
+`Config/Wellness.local.xcconfig`, which git ignores and which wins. The project
 reads them for both targets and both configurations: the bundle IDs, the
 Release server and site URLs (`https://` plus the domain) and the
 `webcredentials:` associated domain all come from them. Debug keeps
 `localhost`. The site vouches for the app through its `APPLE_APP_ID` setting,
 which is the team ID and the bundle ID joined by a dot.
+
+## Build and test
+
+It has no dependencies to install. You need Xcode with an iOS Simulator. Run the
+unit tests from the repo root, on any simulator that
+`xcrun simctl list devices available` names:
+
+```bash
+xcodebuild test -project apps/ios/WellnessSync.xcodeproj -scheme WellnessSync -destination 'platform=iOS Simulator,name=iPhone 18 Pro'
+```
+
+The same command with `build` in place of `test` builds it. A Debug build talks
+to the cms on `http://localhost:3001` and the site on `http://localhost:3000`.
 
 ## Layout
 
@@ -23,8 +37,9 @@ which is the team ID and the bundle ID joined by a dot.
   and the site say to each other. The site's side is
   `apps/site/src/lib/iosApp.ts`.
 - `WellnessSync/Sync`: the request body, the response checks, the token format,
-  the weight and daily-totals cursors, the daily-totals window and aggregation,
-  the sync engine, and the background delivery controller.
+  the connected account, the weight and daily-totals cursors, the daily-totals
+  window and aggregation, the sync engine, and the background delivery
+  controller.
 - `WellnessSync/Health`: the HealthKit anchored weight query, the cumulative
   daily statistics query, the observer query and background delivery registrar,
   and the permission request.
@@ -41,15 +56,28 @@ which is the team ID and the bundle ID joined by a dot.
 Once someone is signed in and the phone is not connected, the app offers to
 connect. One tap creates a sync token from inside the signed-in page, saves it in
 the Keychain, asks for Health access and syncs. "Not now" is remembered, and the
-Account page always has the button. A disconnect on the Account page makes the
-app forget its token. A token that was refused for another reason brings the
-offer back, and nothing replaces it without a tap.
+Account page always has the button. When the connected member disconnects on the
+Account page, the app forgets its token. A token that was refused for another
+reason brings the offer back, and nothing replaces it without a tap.
+
+The app keeps whose account it is connected to. When another member is signed in,
+the Apple Health screen says so and offers to connect their account instead. The
+rules, and how a phone connected by an older build learns its member, are in
+`docs/specs/health-sync-api.md` under "Whose account the phone is connected to".
 
 The app syncs each time it comes to the front, as well as in the background.
-Every finished sync tells the open page, which reloads its readings.
+Every finished sync tells the open page, which reloads its readings. Only one
+sync runs at a time: one asked for while another runs waits, then runs, and all
+that waited together share that one run.
 
 ## Cursors and background delivery
 
+- **Account (`sync.account`)**: the member and the server the cursors belong to.
+  Connecting another member, another server, or a server whose database has lost
+  the phone's last sync clears all three cursors. Connecting again as the same
+  member keeps them. A restored database that still accepts the token takes the
+  next sync, and then no longer looks like one that lost any: delete the app and
+  connect again to send everything.
 - **Weight cursor (`sync.weight.cursor`)**: the archived `HKQueryAnchor` of the
   last batch the cms accepted. It moves only after a verified 200 that accounts
   for every weight sent, and stays put when Health returns nothing at all so
@@ -74,7 +102,9 @@ Every finished sync tells the open page, which reloads its readings.
   scene activates. Every observer wake wraps HealthKit's completion handler in
   `OnceCompletion` and a UIKit background task so the handler is called exactly
   once on every exit path, including failed posts, missing tokens, locked
-  HealthKit errors and background time expiration.
+  HealthKit errors and background time expiration. A type that could not be
+  enabled, or an observer error, is logged under the category
+  `backgroundDelivery`, by type and error code only.
 
 ## The Simulator check
 
@@ -94,9 +124,8 @@ production. The Debug build talks to localhost only.
    `apps/cms` that uses `.next` at the same time.
 2. Build the Debug app pointed at the check's ports, from the repo root:
    `xcodebuild build -project apps/ios/WellnessSync.xcodeproj -scheme WellnessSync -configuration Debug -destination 'platform=iOS Simulator,id=<device id>' -derivedDataPath <scratch>/ios-dd WELLNESS_SERVER_URL=http://localhost:3101 WELLNESS_SITE_URL=http://localhost:3100`
-3. Open the device in T3 Code's Device panel (`device_list`, `device_open`)
-   and install `<scratch>/ios-dd/Build/Products/Debug-iphonesimulator/WellnessSync.app`.
-   Every launch, tap, text entry and screenshot goes through the Device panel.
+3. Open the simulator and install
+   `<scratch>/ios-dd/Build/Products/Debug-iphonesimulator/WellnessSync.app` on it.
 4. Stage 0, unreachable, with no servers running. In Health, add two weights at
    two different times, 1200 steps for today, and 250 kcal active energy for
    today. Open Wellness: it says it couldn't reach Wellness and offers "Try
@@ -117,12 +146,19 @@ production. The Debug build talks to localhost only.
    `daily-health-totals` row updated in place with +500 steps and +100 kcal,
    then logs `IOS_SIM stage=2 pass`.
 8. Stage 3. The spec disconnects the member, as a browser would, and logs
-   `stage=3 disconnected`. Add a fourth weight and 200 more steps in Health and
-   go back to Wellness: it says Apple Health was disconnected and offers to
-   connect. Tap "Connect Apple Health". The spec verifies 4 weights and +200
-   steps, logs `IOS_SIM stage=3 pass`, and exits 0.
-9. Close the device in the Device panel and drop the scratch database:
-   `docker exec wellness-postgres psql -U wellness -d postgres -c 'DROP DATABASE IF EXISTS wellness_ios115 WITH (FORCE)'`.
+   `stage=3 disconnected`. Add a fourth weight, in a later minute than the third
+   (two in one minute share a time and count as one), and 200 more steps in
+   Health and go back to Wellness: it says Apple Health was disconnected and
+   offers to connect. Tap "Connect Apple Health". The spec verifies 4 weights
+   and +200 steps, and logs `IOS_SIM stage=3 pass`.
+9. Stage 4, a second member. Relaunch the app with the stage 4 session, open the
+   Account page and tap "Connect Apple Health". The screen says whose account the
+   phone syncs to and who is signed in. Tap "Connect your account instead". The
+   spec verifies that the second member gets all 4 weights and today's steps,
+   logs `IOS_SIM stage=4 pass`, and exits 0.
+10. Close the simulator and drop the scratch database, in the container that
+   publishes port 5433:
+   `docker exec "$(docker ps -q --filter publish=5433)" psql -U wellness -d postgres -c 'DROP DATABASE IF EXISTS wellness_ios115 WITH (FORCE)'`.
 
 The spec saves a screenshot of the weight tracker after each stage under
 `apps/cms/test-results/ios-sim-check/`. A stage that times out is a failed
@@ -141,8 +177,9 @@ same file. After the TestFlight install:
 2. Check that Background App Refresh is on for Wellness (Settings, General).
    iOS shares Health data in the background only with it on, and the app's Apple
    Health screen says so when it is off.
-3. On a phone that ran Wellness Sync 1.0, confirm it syncs with no setup. On a
-   new one, tap "Connect Apple Health" and allow all three types.
+3. On a phone that was connected before the update, confirm it syncs with no
+   setup and that the Apple Health screen offers no connection. On a new one,
+   tap "Connect Apple Health" and allow all three types.
 4. Scan a barcode, and allow the camera when iOS asks.
 5. Close the app, open it again and confirm it is still signed in.
 

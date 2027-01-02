@@ -7,7 +7,6 @@ export type CalorieBasis = 'eaten' | 'planned'
 export type CalorieTargetState = {
   displayCalories: number
   displayTarget: number | null
-  hasTarget: boolean
   diff: number | null
   band: CalorieBand
   fillPercent: number
@@ -20,6 +19,9 @@ const normalizeWhole = (value: number): number => {
   // Math.round(-0.4) yields -0, which breaks Object.is and leaks into strings.
   return rounded === 0 ? 0 : rounded
 }
+
+const eatenComparison = (diff: number): string =>
+  diff > 0 ? `${diff} over` : `${Math.abs(diff)} left`
 
 // Evaluate after display rounding so colour, fill bar, comparison text and
 // printed totals cannot disagree on half-integer boundaries (wellness#51).
@@ -37,7 +39,6 @@ export const evaluateCalorieTarget = (
     return {
       displayCalories,
       displayTarget: null,
-      hasTarget: false,
       diff: null,
       band: 'none',
       fillPercent: 0,
@@ -66,17 +67,14 @@ export const evaluateCalorieTarget = (
           ? 'at target'
           : 'within 20% of target'
 
-  const eatenComparison = diff > 0 ? `${diff} over` : `${Math.abs(diff)} left`
-
   return {
     displayCalories,
     displayTarget: roundedTarget,
-    hasTarget: true,
     diff,
     band,
     fillPercent,
     bandLabel,
-    progressText: `${displayCalories} of ${roundedTarget} calories, ${eatenComparison}, ${bandLabel}`,
+    progressText: `${displayCalories} of ${roundedTarget} calories, ${eatenComparison(diff)}, ${bandLabel}`,
   }
 }
 
@@ -85,8 +83,6 @@ export const formatCalorieComparison = (
   basis: CalorieBasis,
 ): string | null => {
   if (state.diff === null) return null
-  if (basis === 'eaten') {
-    return state.diff > 0 ? `${state.diff} over` : `${Math.abs(state.diff)} left`
-  }
+  if (basis === 'eaten') return eatenComparison(state.diff)
   return state.diff > 0 ? `+${state.diff}` : `${state.diff}`
 }

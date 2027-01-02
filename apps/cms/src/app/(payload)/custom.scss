@@ -1,0 +1,17 @@
+// The meal builder is a computer-only tool: a narrow window shows its message in
+// place of the cards. `display: none` rather than unmounting, so unsaved edits
+// survive a resize while the hidden cards leave the tab order and the
+// accessibility tree.
+.meal-builder-desktop-only {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .meal-builder-desktop-only {
+    display: block;
+  }
+
+  .meal-builder-workspace {
+    display: none;
+  }
+}

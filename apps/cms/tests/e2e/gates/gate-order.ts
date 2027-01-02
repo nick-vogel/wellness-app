@@ -19,16 +19,16 @@ import {
 // way to express "run A, then B against what A left behind" is two separate
 // invocations, the second under E2E_KEEP_DB=1.
 //
-// WHAT IT DOES AND DOES NOT PROVE. 12 files have 479,001,600 orderings and no
-// gate enumerates them. Independence is achieved BY CONSTRUCTION, from the four
-// contract rules applied to every file; these cases are spot-checks that
-// sample the space. A pass is evidence, not the reason.
+// WHAT IT DOES AND DOES NOT PROVE. No gate enumerates every ordering.
+// Independence is achieved BY CONSTRUCTION, from the four contract rules applied
+// to every file; these cases are spot-checks that sample the space. A pass is
+// evidence, not the reason.
 //
-// Three cases, 54 invocations with today's 12 spec files:
-//   (a) all files in reverse-sorted order   1 fresh + 11 chained = 12
-//   (b) each file twice                     12 pairs             = 24
-//   (c) eight curated poisoning pairs       8 pairs              = 16
-//   plus 2 `pwa` chain heads (see below)                         =  2
+// Three cases:
+//   (a) all files in reverse-sorted order, the first fresh and the rest chained
+//   (b) each file twice, one fresh and one chained
+//   (c) the curated poisoning pairs, and one pair of tests inside scan
+// A chain that begins with daily-view gets a `pwa` head (see below).
 
 const filters = process.argv.slice(2)
 const files = specFiles()
@@ -36,9 +36,7 @@ const scoped = (label: string) => filters.length === 0 || filters.some((n) => la
 
 /**
  * The one deliberately CURATED input in any of the three gates. These pairs
- * encode findings from the dependency map that no glob could discover: which
- * spec poisons which. Written as BASE names so the phase 3 rename does not
- * touch this file.
+ * encode findings that no glob could discover: which spec poisons which.
  *
  * `meal-builder` is passkey's named partner because its `beforeAll` enrolls
  * Alex unconditionally, which is exactly what passkey's exact-count assertions
@@ -47,7 +45,6 @@ const scoped = (label: string) => filters.length === 0 || filters.some((n) => la
 const CURATED_PAIRS: [string, string][] = [
   ['meal-builder', 'daily-view'],
   ['daily-view', 'template-totals'],
-  ['workout-admin', 'workout-logging'],
   ['meal-builder', 'passkey'],
   // calorie-mode switches Alex to calories only and restores it in afterAll;
   // daily-view must still find a macros day after it (wellness#50).
@@ -72,13 +69,9 @@ const CURATED_PAIRS: [string, string][] = [
  * exists. Running write-free `pwa` as the fresh head means the baseline for the
  * chain is seeded, unmutated state, and both daily-view invocations are chained.
  *
- * Case (a) needs no head, but the reason depends on which side of the phase 3
- * rename you are on, so state both. AFTER the rename, reverse-sorted order puts
- * daily-view last. BEFORE it, the `z-` prefix sorts daily-view fifth of eight,
- * with four specs ahead of it. Either way the baseline holds, because no spec
- * other than daily-view WRITES Alex's macroTargets (calorie-mode and calorie-bar
- * write Sam's; meal-builder and template-totals only read them) - that, not the
- * position, is the load-bearing fact.
+ * Case (a) needs no head, because no spec other than daily-view WRITES Alex's
+ * macroTargets (calorie-mode, calorie-bar and protein-guide write Sam's). The
+ * specs that run before daily-view there leave the baseline as seeded.
  */
 const HEAD_BASE = 'pwa'
 const needsHead = (first: string) => first === 'daily-view'
@@ -116,19 +109,10 @@ for (const [first, second] of CURATED_PAIRS) {
 }
 
 const selected = chains.filter((c) => scoped(c.label))
-// The label already contains "scan", so `scoped(label)` alone is the whole
-// test. A previous version also required `scoped('scan')`, which asks whether a
-// filter is a SUBSTRING OF the four-character string "scan" - so filtering by
-// the pair's own label skipped the pair and exited 0.
-const scanPairSelected = scoped(
-  '(c) scan test-level: allergens-on-today-row -> allergens-in-picker',
-)
+const scanPairLabel = '(c) scan test-level: allergens-on-today-row -> allergens-in-picker'
+const scanPairSelected = scoped(scanPairLabel)
 
-// A filter that matches nothing is an ERROR, not an empty pass. The other two
-// gates already guard this; without it here, `gate-order.ts dailyview` (a typo,
-// or a base name that stops matching after the phase 3 rename) printed
-// "0/0 passed ... PASS" and exited 0. Phase 2 and 3 write their criteria as
-// "gate-order filtered to X", so that would certify a criterion never tested.
+// A filter that matches nothing is an ERROR, not an empty pass.
 if (selected.length === 0 && !scanPairSelected) {
   console.error(`gate-order: no chains matched ${filters.join(', ') || '(no filter)'}`)
   process.exit(1)
@@ -143,15 +127,15 @@ const DAILY_VIEW = 'daily-view'
 /*
  * AC 9's BETWEEN-INVOCATIONS half, implemented by the loop below.
  *
- * z-daily-view mutates Alex's `macroTargets` and restores them in teardown. Its
+ * daily-view mutates Alex's `macroTargets` and restores them in teardown. Its
  * own `afterAll` proves the restore ran; this proves nothing survived the
- * invocation boundary. Both are needed: z-template-totals derives its
+ * invocation boundary. Both are needed: template-totals derives its
  * expectations from whatever it reads, so it cannot notice a leftover, and no
  * in-spec assertion can see past the process it runs in.
  *
  * The baseline is read AFTER the chain's own fresh invocation, never before it.
  * A fresh invocation drops and recreates the database inside the Playwright
- * process (`global-setup.ts:26-27`), so anything read earlier belongs to a
+ * process (`globalSetup` in `global-setup.ts`), so anything read earlier belongs to a
  * database that no longer exists. `needsHead` above is what guarantees a chain
  * beginning with daily-view still has a write-free fresh invocation to baseline
  * against.
@@ -163,8 +147,7 @@ for (const chain of selected) {
   // Every invocation this chain makes, so a failure report can name the exact
   // directory its trace survived in (#29).
   const artifacts: string[] = []
-  // Only chains that actually run daily-view pay for the probe. Each probe boots
-  // Payload, so this is the difference between ~9 boots and ~22.
+  // Each probe boots Payload, so only chains that run daily-view pay for one.
   const probed = chain.steps.some((s) => baseName(s.file) === DAILY_VIEW)
   let baseline: string | null = null
 
@@ -204,9 +187,8 @@ for (const chain of selected) {
       output += `\n--- macroTargets after ${baseName(step.file)} ---\n${after}\n`
       if (after !== baseline) {
         ok = false
-        // Every line opens with a token `failureDetail` KEEPS. Written plainly
-        // because the first version of this message was filtered out of the
-        // report entirely: the gate failed, and printed nothing but green ticks.
+        // Every line opens with a token `failureDetail` KEEPS, or the report
+        // would drop the reason.
         output +=
           `\nError: AC 9 FAILED - Alex's macroTargets did not survive the ${baseName(step.file)} invocation.\n` +
           `Expected (baseline, read after the chain's fresh invocation): ${baseline}\n` +
@@ -231,7 +213,6 @@ for (const chain of selected) {
 // by a hardcoded full title or an index, and it is a hard error if either
 // fragment does not select exactly one test - a silently-skipped case would
 // report this gate greener than it is.
-const scanPairLabel = '(c) scan test-level: allergens-on-today-row -> allergens-in-picker'
 if (scanPairSelected) {
   const scanTests = discoverTests().filter((t) => baseName(t.file) === 'scan')
   const pick = (fragment: string) => {

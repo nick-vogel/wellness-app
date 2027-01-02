@@ -1,20 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
-import { createFileRoute, Link, useRouter } from '@tanstack/react-router'
+import { createFileRoute, useRouter } from '@tanstack/react-router'
 
-import { AppleHealthSection } from '@/components/AppleHealthSection'
-import { fetchMe, passkeyAdd, signOut, type Me } from '@/lib/auth'
-import { PUBLIC_API_BASE } from '@/lib/api'
+import { AppleHealthSection, LocalTime } from '@/components/AppleHealthSection'
+import { CalorieSuggestion } from '@/components/CalorieSuggestion'
+import { ErrorLine } from '@/components/ErrorLine'
+import { NavButton } from '@/components/NavButton'
+import { passkeyAdd, signOut, type Me } from '@/lib/auth'
+import { api } from '@/lib/api'
 
 export const Route = createFileRoute('/account')({
-  loader: () => fetchMe(),
   component: Account,
 })
 
 function Account() {
-  const me = Route.useLoaderData()
+  const { me } = Route.useRouteContext()
   const router = useRouter()
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [signOutError, setSignOutError] = useState<string | null>(null)
 
   if (!me) return null
 
@@ -32,8 +35,13 @@ function Account() {
   }
 
   const logout = async () => {
-    await signOut()
-    window.location.href = '/login'
+    setSignOutError(null)
+    try {
+      await signOut()
+      window.location.href = '/login'
+    } catch {
+      setSignOutError('Sign-out did not complete. You may still be signed in. Try again.')
+    }
   }
 
   return (
@@ -42,42 +50,17 @@ function Account() {
         <header className="flex flex-col gap-3">
           <h1 className="text-2xl font-bold text-indigo-900">Account</h1>
           <nav className="flex items-center gap-2">
-            <Link
-              to="/"
-              className="inline-flex min-h-[44px] min-w-[44px] flex-1 items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-            >
-              Today
-            </Link>
-            <Link
-              to="/workouts"
-              className="inline-flex min-h-[44px] min-w-[44px] flex-1 items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-            >
-              Workouts
-            </Link>
-            <Link
-              to="/weight"
-              className="inline-flex min-h-[44px] min-w-[44px] flex-1 items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-            >
-              Weight
-            </Link>
+            <NavButton to="/" className="flex-1 px-3">Today</NavButton>
+            <NavButton to="/workouts" className="flex-1 px-3">Workouts</NavButton>
+            <NavButton to="/weight" className="flex-1 px-3">Weight</NavButton>
           </nav>
         </header>
       ) : (
         <header className="flex items-center justify-between">
           <h1 className="text-2xl font-bold text-indigo-900">Account</h1>
           <nav className="flex items-center gap-3">
-            <Link
-              to="/"
-              className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-            >
-              Today
-            </Link>
-            <Link
-              to="/workouts"
-              className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-            >
-              Workouts
-            </Link>
+            <NavButton to="/">Today</NavButton>
+            <NavButton to="/workouts">Workouts</NavButton>
           </nav>
         </header>
       )}
@@ -93,26 +76,24 @@ function Account() {
 
       <TargetsSection me={me} onSaved={() => void router.invalidate()} />
 
+      <CalorieSuggestion me={me} onSaved={() => void router.invalidate()} />
+
       <section className="flex flex-col gap-3">
         <h2 className="text-lg font-medium">Passkeys</h2>
         <ul className="flex flex-col gap-2" aria-label="Registered passkeys">
-          {(me.passkeys ?? []).map((p) => (
+          {me.passkeys.map((p) => (
             <li key={p.credentialId} className="rounded-md border border-gray-200 p-3 text-sm">
               <span className="font-medium">{p.deviceName || 'Passkey'}</span>
               <span className="block text-xs text-gray-500">
-                added {p.createdAt ? new Date(p.createdAt).toLocaleDateString() : 'earlier'}
+                added {p.createdAt ? <LocalTime iso={p.createdAt} withTime={false} /> : 'earlier'}
               </span>
             </li>
           ))}
-          {(me.passkeys ?? []).length === 0 ? (
+          {me.passkeys.length === 0 ? (
             <li className="text-sm text-gray-500">No passkeys yet.</li>
           ) : null}
         </ul>
-        {error ? (
-          <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-700">
-            {error}
-          </p>
-        ) : null}
+        {error ? <ErrorLine message={error} /> : null}
         <button
           type="button"
           onClick={addPasskey}
@@ -123,6 +104,7 @@ function Account() {
         </button>
       </section>
 
+      {signOutError ? <ErrorLine message={signOutError} /> : null}
       <button
         type="button"
         onClick={logout}
@@ -158,6 +140,9 @@ function TrackingSection({ me, onSaved }: { me: Me; onSaved: () => void }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  // A copy, not `pending ?? me.trackingMode` (wellness#166): a second tap can be
+  // refused before the first one's refresh lands, and has to go back to the value
+  // that was saved, which `me` does not hold yet. The same goes for the toggle below.
   useEffect(() => {
     setMode(me.trackingMode)
   }, [me.trackingMode])
@@ -169,9 +154,8 @@ function TrackingSection({ me, onSaved }: { me: Me; onSaved: () => void }) {
     setSaving(true)
     setError(null)
     try {
-      const res = await fetch(`${PUBLIC_API_BASE}/users/${me.id}`, {
+      const res = await api(`/users/${me.id}`, {
         method: 'PATCH',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ trackingMode: next }),
       })
@@ -211,11 +195,7 @@ function TrackingSection({ me, onSaved }: { me: Me; onSaved: () => void }) {
           </label>
         ))}
       </fieldset>
-      {error ? (
-        <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-700">
-          {error}
-        </p>
-      ) : null}
+      {error ? <ErrorLine message={error} /> : null}
     </section>
   )
 }
@@ -235,9 +215,8 @@ function WeightTrackerSection({ me, onSaved }: { me: Me; onSaved: () => void }) 
     setSaving(true)
     setError(null)
     try {
-      const res = await fetch(`${PUBLIC_API_BASE}/users/${me.id}`, {
+      const res = await api(`/users/${me.id}`, {
         method: 'PATCH',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ weightTrackerEnabled: next }),
       })
@@ -274,11 +253,7 @@ function WeightTrackerSection({ me, onSaved }: { me: Me; onSaved: () => void }) 
           </span>
         </span>
       </label>
-      {error ? (
-        <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-700">
-          {error}
-        </p>
-      ) : null}
+      {error ? <ErrorLine message={error} /> : null}
     </section>
   )
 }
@@ -315,6 +290,10 @@ function TargetsSection({ me, onSaved }: { me: Me; onSaved: () => void }) {
     carbs: me.macroTargets.carbs?.toString() ?? '',
     fat: me.macroTargets.fat?.toString() ?? '',
   }))
+  // A target that differs from the last one loaded replaces what its box holds.
+  // Keeping only the typed text with the target it was typed over does not do this
+  // (wellness#166): a target put back elsewhere would bring the old text back, and
+  // a save would overwrite the newer one.
   const prevTargets = useRef(me.macroTargets)
   useEffect(() => {
     const prev = prevTargets.current
@@ -350,9 +329,8 @@ function TargetsSection({ me, onSaved }: { me: Me; onSaved: () => void }) {
     setSaved(false)
     setError(null)
     try {
-      const res = await fetch(`${PUBLIC_API_BASE}/users/${me.id}`, {
+      const res = await api(`/users/${me.id}`, {
         method: 'PATCH',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           macroTargets: Object.fromEntries(
@@ -404,11 +382,7 @@ function TargetsSection({ me, onSaved }: { me: Me; onSaved: () => void }) {
           A target cannot be negative: {bad.map((b) => b.label).join(', ')}.
         </p>
       ) : null}
-      {error ? (
-        <p role="alert" className="rounded-md bg-red-50 p-3 text-sm text-red-700">
-          {error}
-        </p>
-      ) : null}
+      {error ? <ErrorLine message={error} /> : null}
       <button
         type="button"
         onClick={() => void save()}

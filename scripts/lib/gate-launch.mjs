@@ -1,5 +1,5 @@
 // The gate profile of `node scripts/with-env.mjs <app> gate` (eng-pipeline#55).
-// whole-christianity's and Riverbed's `scripts/lib/gate-launch.mjs` are its twins.
+// Riverbed's `scripts/lib/gate-launch.mjs` is its twin.
 //
 // A gate that needs a value the dev server holds, such as Riverbed's
 // `gate-poll.mjs` and its CRON_SECRET, has to read it from the same local env.

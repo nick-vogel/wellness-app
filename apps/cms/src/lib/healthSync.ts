@@ -4,10 +4,12 @@ import type { Payload } from 'payload'
 import type { User } from '@/payload-types'
 import { dateStringInTz } from './day'
 import {
+  BAD_TIME_REFUSAL,
   FUTURE_RECORDED_AT_ALLOWANCE_MS,
   KG_PER_POUND,
   MAX_WEIGHT_LBS,
   MIN_WEIGHT_KG,
+  parseTimestampIso,
 } from './weight'
 
 // Apple Health sync token (wellness#56, ADR 0002): 256-bit random, base64url,
@@ -156,6 +158,9 @@ export function parseWeightSample(raw: unknown, now: Date): ParsedWeightSample {
   const recordedAt = parseZonedTimestamp(rawRecordedAt)
   if (!recordedAt) {
     return { ok: false, error: 'recordedAt must be an ISO 8601 timestamp with a time zone.' }
+  }
+  if (!parseTimestampIso(recordedAt)) {
+    return { ok: false, recordedAt, error: BAD_TIME_REFUSAL }
   }
 
   if (

@@ -1,4 +1,5 @@
 import Foundation
+import HealthKit
 import Synchronization
 @testable import WellnessSync
 
@@ -14,8 +15,9 @@ actor FakeWeightSource: WeightSource {
 
     private var entries: [Entry] = []
     private(set) var reads = 0
-    private var failure: WeightSourceError?
+    private var failure: HealthSourceError?
     private var readable = true
+    private var held: (started: Signal, released: Signal)?
 
     init(count: Int = 0) {
         entries = Self.weights(from: 0, count: count)
@@ -40,7 +42,7 @@ actor FakeWeightSource: WeightSource {
         entries += Array(repeating: .deletion, count: count)
     }
 
-    func failReads(with error: WeightSourceError?) {
+    func failReads(with error: HealthSourceError?) {
         failure = error
     }
 
@@ -52,8 +54,19 @@ actor FakeWeightSource: WeightSource {
         readable = allowed
     }
 
-    func weights(after cursor: Data?, limit: Int) async throws(WeightSourceError) -> WeightBatch {
+    func holdNextRead() -> (started: Signal, released: Signal) {
+        let held = (started: Signal(), released: Signal())
+        self.held = held
+        return held
+    }
+
+    func weights(after cursor: Data?, limit: Int) async throws(HealthSourceError) -> WeightBatch {
         reads += 1
+        if let held {
+            self.held = nil
+            held.started.signal()
+            await held.released.wait()
+        }
         if let failure { throw failure }
         guard readable else {
             return WeightBatch(samples: [], cursor: Data(String(entries.count).utf8), returnedCount: 0)
@@ -66,18 +79,10 @@ actor FakeWeightSource: WeightSource {
 }
 
 /// An in-memory daily-totals source filtered independently by each metric's
-/// requested `[start, end]` window.
+/// requested window, from the start of its first day as the HealthKit source is.
 actor FakeDailyTotalsSource: DailyTotalsSource {
-    struct Query: Equatable, Sendable {
-        let activeEnergyStart: Date
-        let stepsStart: Date
-        let end: Date
-        let timeZone: TimeZone
-    }
-
     private var entries: [DailyTotal]
-    private var preWindowSpillover: [DailyTotal] = []
-    private(set) var queries: [Query] = []
+    private(set) var reads = 0
     private var failure: HealthSourceError?
     private var activeEnergyReadable = true
     private var stepsReadable = true
@@ -86,16 +91,8 @@ actor FakeDailyTotalsSource: DailyTotalsSource {
         entries = totals.sorted { $0.dayStart < $1.dayStart }
     }
 
-    var reads: Int { queries.count }
-
     func setTotals(_ totals: [DailyTotal]) {
         entries = totals.sorted { $0.dayStart < $1.dayStart }
-    }
-
-    /// Simulates HealthKit's `options: []` overlap returning a fragment bucket
-    /// for a day before the requested window start.
-    func setPreWindowSpillover(_ totals: [DailyTotal]) {
-        preWindowSpillover = totals
     }
 
     func failReads(with error: HealthSourceError?) {
@@ -118,21 +115,45 @@ actor FakeDailyTotalsSource: DailyTotalsSource {
         through end: Date,
         timeZone: TimeZone
     ) async throws(HealthSourceError) -> [DailyTotal] {
-        queries.append(Query(
-            activeEnergyStart: activeEnergyStart,
-            stepsStart: stepsStart,
-            end: end,
-            timeZone: timeZone
-        ))
+        reads += 1
         if let failure { throw failure }
-        let inWindow = entries.compactMap { entry -> DailyTotal? in
+        let calendar = DailyTotalsWindow.calendar(for: timeZone)
+        let energyWindowStart = calendar.startOfDay(for: activeEnergyStart)
+        let stepsWindowStart = calendar.startOfDay(for: stepsStart)
+        return entries.compactMap { entry -> DailyTotal? in
             guard entry.dayStart <= end else { return nil }
-            let energy = (activeEnergyReadable && entry.dayStart >= activeEnergyStart) ? entry.activeEnergyKcal : nil
-            let steps = (stepsReadable && entry.dayStart >= stepsStart) ? entry.steps : nil
+            let energy = (activeEnergyReadable && entry.dayStart >= energyWindowStart) ? entry.activeEnergyKcal : nil
+            let steps = (stepsReadable && entry.dayStart >= stepsWindowStart) ? entry.steps : nil
             guard energy != nil || steps != nil else { return nil }
             return DailyTotal(dayStart: entry.dayStart, activeEnergyKcal: energy, steps: steps)
         }
-        return (preWindowSpillover + inWindow).sorted { $0.dayStart < $1.dayStart }
+    }
+}
+
+/// Lets a test wait until something has happened a number of times.
+final class Signal: Sendable {
+    private typealias Waiter = (count: Int, continuation: CheckedContinuation<Void, Never>)
+    private let state = Mutex<(count: Int, waiters: [Waiter])>((0, []))
+
+    func signal() {
+        let ready = state.withLock { current -> [Waiter] in
+            current.count += 1
+            let count = current.count
+            defer { current.waiters.removeAll { $0.count <= count } }
+            return current.waiters.filter { $0.count <= count }
+        }
+        for waiter in ready { waiter.continuation.resume() }
+    }
+
+    func wait(for count: Int = 1) async {
+        await withCheckedContinuation { continuation in
+            let reached = state.withLock { current -> Bool in
+                if current.count >= count { return true }
+                current.waiters.append((count, continuation))
+                return false
+            }
+            if reached { continuation.resume() }
+        }
     }
 }
 
@@ -142,6 +163,7 @@ actor FakeIngestClient: IngestClient {
     typealias Reply = @Sendable (IngestPayload) -> Result<IngestSummary, IngestError>
 
     private(set) var received: [IngestPayload] = []
+    private(set) var tokens: [String] = []
     private var script: [Reply] = []
     private var held: CheckedContinuation<Void, any Error>?
     private var holdStarted: CheckedContinuation<Void, Never>?
@@ -156,11 +178,8 @@ actor FakeIngestClient: IngestClient {
     static let accept: Reply = { payload in
         .success(IngestSummary(
             syncedAt: syncedAt,
-            received: payload.weights.count, created: payload.weights.count,
-            updated: 0, unchanged: 0, deleted: 0, rejected: 0,
-            dailyTotalsReceived: payload.dailyTotals.count,
-            dailyTotalsCreated: payload.dailyTotals.count,
-            dailyTotalsUpdated: 0, dailyTotalsUnchanged: 0, dailyTotalsRejected: 0
+            received: payload.weights.count, rejected: 0,
+            dailyTotalsReceived: payload.dailyTotals.count, dailyTotalsRejected: 0
         ))
     }
 
@@ -229,6 +248,7 @@ actor FakeIngestClient: IngestClient {
 
     func send(_ payload: IngestPayload, token: String) async throws(IngestError) -> IngestSummary {
         received.append(payload)
+        tokens.append(token)
         if holdNext {
             holdNext = false
             do {
@@ -254,6 +274,7 @@ final class InMemoryCursorStore: CursorStore {
 
     func load() -> Data? { value.withLock { $0 } }
     func save(_ cursor: Data) { value.withLock { $0 = cursor } }
+    func clear() { value.withLock { $0 = nil } }
 }
 
 final class InMemoryDailyTotalsCursorStore: DailyTotalsCursorStore {
@@ -267,25 +288,12 @@ final class InMemoryDailyTotalsCursorStore: DailyTotalsCursorStore {
     func save(_ cursors: DailyTotalsCursors) { value.withLock { $0 = cursors } }
 }
 
-final class FixedSyncClock: SyncClock {
-    private let state: Mutex<(Date, TimeZone)>
+struct FixedSyncClock: SyncClock {
+    var date = Date(timeIntervalSince1970: 1_798_124_645)
+    var zone = TimeZone(identifier: "America/New_York")!
 
-    init(
-        now: Date = Date(timeIntervalSince1970: 1_798_124_645),
-        timeZone: TimeZone = TimeZone(identifier: "America/New_York")!
-    ) {
-        state = Mutex((now, timeZone))
-    }
-
-    func set(now: Date, timeZone: TimeZone? = nil) {
-        state.withLock { current in
-            current.0 = now
-            if let timeZone { current.1 = timeZone }
-        }
-    }
-
-    func now() -> Date { state.withLock(\.0) }
-    func timeZone() -> TimeZone { state.withLock(\.1) }
+    func now() -> Date { date }
+    func timeZone() -> TimeZone { zone }
 }
 
 final class InMemoryTokenStore: TokenStore {
@@ -365,6 +373,17 @@ final class InMemoryTokenStore: TokenStore {
     }
 }
 
+final class InMemoryConnectedAccountStore: ConnectedAccountStore {
+    private let value: Mutex<ConnectedAccount?>
+
+    init(_ account: ConnectedAccount? = nil) {
+        value = Mutex(account)
+    }
+
+    func load() -> ConnectedAccount? { value.withLock { $0 } }
+    func save(_ account: ConnectedAccount) { value.withLock { $0 = account } }
+}
+
 final class InMemoryStatusStore: SyncStatusStore {
     private let value: Mutex<SyncStatus>
 
@@ -388,19 +407,14 @@ final class InMemoryAuthorizationRecordStore: AuthorizationRecordStore {
 }
 
 final class FakeObserverRegistrar: ObserverRegistrar {
-    struct EnableCall: Equatable, Sendable {
-        let type: ObservedHealthType
-        let frequency: BackgroundDeliveryFrequency
-    }
-
     typealias UpdateHandler = @Sendable ((any Error)?, @escaping @Sendable () -> Void) -> Void
 
     let isHealthDataAvailable: Bool
     private let state = Mutex<(
-        registeredTypes: [[ObservedHealthType]],
+        registeredTypes: [[HKQuantityTypeIdentifier]],
         liveHandlers: [UpdateHandler],
         stopCount: Int,
-        enableCalls: [EnableCall],
+        enableCalls: [ObservedTypeRegistration],
         enableFailure: (any Error)?
     )>(([], [], 0, [], nil))
 
@@ -408,17 +422,17 @@ final class FakeObserverRegistrar: ObserverRegistrar {
         self.isHealthDataAvailable = isHealthDataAvailable
     }
 
-    var registeredTypes: [[ObservedHealthType]] { state.withLock(\.registeredTypes) }
+    var registeredTypes: [[HKQuantityTypeIdentifier]] { state.withLock(\.registeredTypes) }
     var liveObserverCount: Int { state.withLock { $0.liveHandlers.count } }
     var stopCount: Int { state.withLock(\.stopCount) }
-    var enableCalls: [EnableCall] { state.withLock(\.enableCalls) }
+    var enableCalls: [ObservedTypeRegistration] { state.withLock(\.enableCalls) }
 
     func setEnableFailure(_ error: (any Error)?) {
         state.withLock { $0.enableFailure = error }
     }
 
     func registerObserver(
-        for types: [ObservedHealthType],
+        for types: [HKQuantityTypeIdentifier],
         updateHandler: @escaping UpdateHandler
     ) {
         state.withLock {
@@ -437,11 +451,11 @@ final class FakeObserverRegistrar: ObserverRegistrar {
     }
 
     func enableBackgroundDelivery(
-        for type: ObservedHealthType,
-        frequency: BackgroundDeliveryFrequency
+        for type: HKQuantityTypeIdentifier,
+        frequency: HKUpdateFrequency
     ) async throws {
         let failure = state.withLock { state -> (any Error)? in
-            state.enableCalls.append(EnableCall(type: type, frequency: frequency))
+            state.enableCalls.append(ObservedTypeRegistration(type: type, frequency: frequency))
             return state.enableFailure
         }
         if let failure { throw failure }
@@ -457,7 +471,6 @@ final class FakeObserverRegistrar: ObserverRegistrar {
 
 final class FakeBackgroundTaskAssertion: BackgroundTaskAssertion {
     struct Record: Sendable {
-        let name: String
         var endCount = 0
         let onExpiration: @Sendable () -> Void
     }
@@ -480,7 +493,7 @@ final class FakeBackgroundTaskAssertion: BackgroundTaskAssertion {
         onExpiration: @escaping @Sendable () -> Void
     ) -> @Sendable () -> Void {
         let index = records.withLock { list -> Int in
-            list.append(Record(name: name, onExpiration: onExpiration))
+            list.append(Record(onExpiration: onExpiration))
             return list.count - 1
         }
         let ended = Mutex(false)
@@ -497,6 +510,16 @@ final class FakeBackgroundTaskAssertion: BackgroundTaskAssertion {
 }
 
 final class FakeHealthAuthorization: HealthAuthorizing {
+    struct AccessFailed: Error {}
+
+    /// A check that has taken its result and waits to return it.
+    struct HeldAccess {
+        let started = Signal()
+        let released = Signal()
+    }
+
+    private let accessFails = Mutex(false)
+    private let heldAccess = Mutex<HeldAccess?>(nil)
     private let current: Mutex<HealthAccess>
     private let afterRequest: HealthAccess
     private let requestCountStorage = Mutex(0)
@@ -508,8 +531,29 @@ final class FakeHealthAuthorization: HealthAuthorizing {
 
     var requestCount: Int { requestCountStorage.withLock { $0 } }
 
-    func access() async -> HealthAccess {
-        current.withLock { $0 }
+    func failAccess(_ fails: Bool) {
+        accessFails.withLock { $0 = fails }
+    }
+
+    func holdNextAccess() -> HeldAccess {
+        let held = HeldAccess()
+        heldAccess.withLock { $0 = held }
+        return held
+    }
+
+    func access() async throws -> HealthAccess {
+        let held = heldAccess.withLock { held in
+            defer { held = nil }
+            return held
+        }
+        let fails = accessFails.withLock { $0 }
+        let access = current.withLock { $0 }
+        if let held {
+            held.started.signal()
+            await held.released.wait()
+        }
+        if fails { throw AccessFailed() }
+        return access
     }
 
     func request() async throws {
@@ -521,16 +565,44 @@ final class FakeHealthAuthorization: HealthAuthorizing {
 /// Stands in for the signed-in page. Each call hands out a different token, as
 /// the cms does.
 @MainActor
-final class FakeTokenIssuer: SyncTokenIssuing {
+final class FakeSignedInPage: SignedInPage {
+    nonisolated static let alex = Member(id: 1, name: "Alex")
+    nonisolated static let sam = Member(id: 2, name: "Sam")
+
     private(set) var issued: [String] = []
     var failure: TokenIssueError?
+    var member = alex
+    /// The signed-in member's `syncToken.lastSyncedAt`, as `FakeIngestClient`
+    /// leaves it.
+    var lastSyncedAt: Date? = FakeIngestClient.syncedAt
+    /// A server older than wellness#202 answers with the token alone.
+    var namesTheMember = true
+    private var held: (started: Signal, released: Signal)?
 
-    func issueToken() async throws(TokenIssueError) -> String {
+    /// The next answer to who is signed in is taken, and waits to be returned.
+    func holdNextAnswer() -> (started: Signal, released: Signal) {
+        let held = (started: Signal(), released: Signal())
+        self.held = held
+        return held
+    }
+
+    func signedInMember() async throws(TokenIssueError) -> SignedInMember {
+        if let failure { throw failure }
+        let answer = SignedInMember(member: member, lastSyncedAt: lastSyncedAt)
+        if let held {
+            self.held = nil
+            held.started.signal()
+            await held.released.wait()
+        }
+        return answer
+    }
+
+    func issueToken() async throws(TokenIssueError) -> IssuedToken {
         if let failure { throw failure }
         let digit = String(issued.count + 1)
         let token = "wsync_" + String(repeating: digit, count: 43)
         issued.append(token)
-        return token
+        return IssuedToken(token: token, member: namesTheMember ? member : nil)
     }
 }
 

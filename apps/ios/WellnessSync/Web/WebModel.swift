@@ -6,7 +6,7 @@ import WebKit
 /// lives in WebKit's own persistent store.
 @MainActor
 @Observable
-final class WebModel: NSObject, SyncTokenIssuing {
+final class WebModel: NSObject, SignedInPage {
     /// The page on screen, once it has loaded.
     private(set) var page: URL?
     private(set) var loadFailed = false
@@ -60,19 +60,28 @@ final class WebModel: NSObject, SyncTokenIssuing {
         webView.evaluateJavaScript(WebBridge.healthSyncedScript, completionHandler: nil)
     }
 
-    func issueToken() async throws(TokenIssueError) -> String {
+    func signedInMember() async throws(TokenIssueError) -> SignedInMember {
+        let url = serverURL.appending(path: WebBridge.signedInMemberPath)
+            .appending(queryItems: WebBridge.signedInMemberQuery)
+        return try WellnessSync.signedInMember(fromReply: await ask(WebBridge.signedInMemberScript, url))
+    }
+
+    func issueToken() async throws(TokenIssueError) -> IssuedToken {
+        let url = serverURL.appending(path: "api/health-sync/token")
+        return try issuedToken(fromReply: await ask(WebBridge.issueTokenScript, url))
+    }
+
+    private func ask(_ script: String, _ url: URL) async throws(TokenIssueError) -> Any? {
         guard let page, SiteNavigation.isSignedInPage(page) else { throw .signedOut }
-        let reply: Any?
         do {
-            reply = try await webView.callAsyncJavaScript(
-                WebBridge.issueTokenScript,
-                arguments: ["url": serverURL.appending(path: "api/health-sync/token").absoluteString],
+            return try await webView.callAsyncJavaScript(
+                script,
+                arguments: ["url": url.absoluteString],
                 contentWorld: appWorld
             )
         } catch {
             throw .unreachable
         }
-        return try syncToken(fromIssueReply: reply)
     }
 
     private func makeWebView() -> WKWebView {

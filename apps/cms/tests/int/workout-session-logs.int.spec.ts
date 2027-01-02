@@ -6,14 +6,15 @@ import type { Exercise, User, WeekProgram, WorkoutDayTemplate } from '@/payload-
 
 import { todayInHousehold } from '@/lib/day'
 
-// Phase 4 Step 2 gate (AC 16 access rule + AC 9's deferred session-log
-// clause): household-shared read, own-only create/update/delete, server-side
-// date, and delete blocking extended to log references.
+// AC 16's access rule and AC 9's session-log clause: household-shared read,
+// own-only create/update/delete, server-side date, and delete blocking extended
+// to log references.
 
 let payload: Payload
 let alex: User
 let sam: User
 let squat: Exercise
+let press: Exercise
 let template: WorkoutDayTemplate
 let program: WeekProgram
 
@@ -21,10 +22,19 @@ const logData = (member: User['id'], exercise: Exercise['id']) => ({
   member,
   program: program.id,
   programDay: template.id,
-  entries: [{ exercise, sets: [{ reps: 5, weight: 185 }] }],
+  entries: [
+    {
+      exercise,
+      sets: [
+        { reps: 5, weight: 185 },
+        { reps: 4, weight: 190 },
+      ],
+    },
+    { exercise: press.id, sets: [{ reps: 8, weight: 95 }] },
+  ],
 })
 
-describe('session logs (Phase 4 Step 2)', () => {
+describe('session logs', () => {
   beforeAll(async () => {
     payload = await getPayload({ config: await config })
     alex = await payload.create({
@@ -42,6 +52,10 @@ describe('session logs (Phase 4 Step 2)', () => {
     squat = await payload.create({
       collection: 'exercises',
       data: { name: 'Logs BB Back Squat', category: legs.id },
+    })
+    press = await payload.create({
+      collection: 'exercises',
+      data: { name: 'Logs Overhead Press', category: legs.id },
     })
     template = await payload.create({
       collection: 'workout-day-templates',
@@ -64,6 +78,37 @@ describe('session logs (Phase 4 Step 2)', () => {
     })
     expect(log.date).toBe(expected)
     expect(log.date).not.toBe('2020-01-01')
+  })
+
+  it('reads back to its member with the program, the day and every set in order', async () => {
+    const created = await payload.create({
+      collection: 'session-logs',
+      data: logData(alex.id, squat.id),
+      user: alex,
+      overrideAccess: false,
+    })
+    const log = await payload.findByID({
+      collection: 'session-logs',
+      id: created.id,
+      depth: 0,
+      user: alex,
+      overrideAccess: false,
+    })
+    expect(log.member).toBe(alex.id)
+    expect(log.program).toBe(program.id)
+    expect(log.programDay).toBe(template.id)
+    expect(
+      log.entries?.map((entry) => [entry.exercise, entry.sets?.map((s) => [s.reps, s.weight])]),
+    ).toEqual([
+      [
+        squat.id,
+        [
+          [5, 185],
+          [4, 190],
+        ],
+      ],
+      [press.id, [[8, 95]]],
+    ])
   })
 
   it('rejects A creating a log with member: B (boolean create rule)', async () => {
@@ -133,7 +178,7 @@ describe('session logs (Phase 4 Step 2)', () => {
     expect(deleted.id).toBe(samLog.id)
   })
 
-  it('rejects reassigning an own log to the other member (review pass 1 advisory)', async () => {
+  it('rejects reassigning an own log to the other member', async () => {
     const log = await payload.create({
       collection: 'session-logs',
       data: logData(alex.id, squat.id),

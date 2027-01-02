@@ -1,21 +1,17 @@
 import { expect, test } from '@playwright/test'
 
 import {
-  HOOK_TIMEOUT,
   PHONE,
   api,
   enrollAndLand,
-  getOwnMacroTargets,
-  getOwnTrackingMode,
   gotoHydrated,
-  myUser,
   resetOwnWeight,
-  restoreOwnMacroTargets,
+  restoreSettingsAfter,
   setOwnMacroTargets,
   setOwnTrackingMode,
+  setOwnWeightTracker,
   shotDir,
   type MacroTargets,
-  type TrackingMode,
 } from './helpers'
 import { SITE_URL } from './helpers/urls'
 
@@ -29,30 +25,7 @@ const SAM = 'sam@example.com'
 const SHOTS = shotDir('protein-guide')
 const NO_TARGETS: MacroTargets = { calories: null, protein: null, carbs: null, fat: null }
 
-let samMode: TrackingMode | undefined
-let samTargets: MacroTargets | undefined
-
-test.beforeAll(async ({ browser }) => {
-  test.setTimeout(HOOK_TIMEOUT)
-  const ctx = await browser.newContext({ viewport: PHONE })
-  const sam = await enrollAndLand(ctx, SAM)
-  samTargets = (await getOwnMacroTargets(sam)) ?? NO_TARGETS
-  samMode = await getOwnTrackingMode(sam)
-  await ctx.close()
-})
-
-test.afterAll(async ({ browser }) => {
-  test.setTimeout(HOOK_TIMEOUT)
-  if (!samMode || !samTargets) return
-  const ctx = await browser.newContext({ viewport: PHONE })
-  const sam = await enrollAndLand(ctx, SAM)
-  await restoreOwnMacroTargets(sam, samTargets)
-  await setOwnTrackingMode(sam, samMode)
-  await resetOwnWeight(sam)
-  const restored = { targets: await getOwnMacroTargets(sam), mode: await getOwnTrackingMode(sam) }
-  await ctx.close()
-  expect(restored).toEqual({ targets: samTargets, mode: samMode })
-})
+restoreSettingsAfter(SAM, resetOwnWeight)
 
 test('a recent weigh-in puts the protein line on the day page, and a visible protein target replaces it', async ({
   browser,
@@ -62,11 +35,7 @@ test('a recent weigh-in puts the protein line on the day page, and a visible pro
   await resetOwnWeight(sam)
   await setOwnTrackingMode(sam, 'macros')
   await setOwnMacroTargets(sam, NO_TARGETS)
-  const { id } = await myUser(sam)
-  await api(sam, `/api/users/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ weightTrackerEnabled: true }),
-  })
+  await setOwnWeightTracker(sam, true)
 
   const line = sam.getByText('Protein: aim for about 130 g today', { exact: true })
   const loading = sam.getByText('Loading your day...')

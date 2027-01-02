@@ -1,6 +1,6 @@
 // The local environment, and what it must and must never hold (eng-pipeline#55).
-// whole-christianity's `scripts/lib/local-env.mjs` is its twin, and Riverbed's
-// is the original, so a fix belongs in all three.
+// Riverbed's `scripts/lib/local-env.mjs` is the original, so a fix belongs in
+// every copy.
 //
 // The values come from this project's `local.env` in the private secrets repo,
 // encrypted with SOPS to the `dev` key and the recovery key, or from
@@ -14,7 +14,7 @@
 // it reads is a value the secrets repo holds, so its scripts stay bare. The
 // app map stays, so a site name that one day needs a value adds `site` to
 // `APPS` and an `apps/site/.env.example`, and the wrapper drops the CMS's names
-// from the site (`foreignNames`), the way whole-christianity does.
+// from the site (`foreignNames`).
 //
 // PER-LANE NAMES are the names that differ per worktree, which the file must
 // never hold. A wellness lane shares the dev database `wellness` with every
@@ -22,14 +22,9 @@
 // gets of its own is its e2e database and its two ports, set in the shell from
 // the lane's `.lane-env` (`apps/cms/tests/e2e/helpers/urls.ts`), and the two
 // origins built from those ports. A value for any of them in the file would win
-// over the lane's shell (see below) and aim every lane's e2e run at one database
-// and one pair of ports, so `pnpm env:check` fails the file if it holds one.
-//
-// `sops exec-env` puts the decrypted values AFTER the inherited environment, so a
-// name in the file wins over the same name in `.env` or the shell. That is why
-// the e2e suite's CMS server runs the bare `next dev` and not the wrapped
-// `pnpm dev`: the suite points that server at the e2e database through the
-// shell, and a wrapped server would take the file's dev `DATABASE_URL` instead.
+// over the lane's shell (`with-env.mjs` says why) and aim every lane's e2e run at
+// one database and one pair of ports, so `pnpm env:check` fails the file if it
+// holds one.
 //
 // This module is the pure half of `pnpm env:check` (scripts/check-local-env.mjs)
 // and of the wrapper's name check. It decides and formats; it never decrypts and
@@ -144,8 +139,8 @@ const SHELL_NAMES = Object.freeze(['PWD', 'OLDPWD', 'SHLVL', '_', '__CF_USER_TEX
  * The names the file holds that no app expects: the decrypting child's names,
  * less the ones it started with, the shell's own, and every expected name.
  *
- * Names only. A stray name is drift in the file, such as an old line kept by
- * mistake (whole-christianity's `; DATABASE_URL=` once was): the name may hold a value nobody reads.
+ * Names only. A stray name is drift in the file, such as an old commented line
+ * kept by mistake (`; DATABASE_URL=`): the name may hold a value nobody reads.
  */
 export function strayNames({ childNames, startNames, expected }) {
   const known = new Set([...startNames, ...SHELL_NAMES, ...expected, ...PER_LANE_NAMES])
@@ -159,12 +154,8 @@ export function strayNames({ childNames, startNames, expected }) {
 export function formatAudit(audit, source = 'the local env', example = '.env.example') {
   const lines = []
   if (audit.ok) {
-    if (PER_LANE_NAMES.length === 0) {
-      lines.push(`PASS: ${source} delivers all ${audit.expectedCount} names from ${example}.`)
-    } else {
-      lines.push(`PASS: ${source} delivers all ${audit.expectedCount} names from ${example}`)
-      lines.push('      except the per-lane ones, and holds no per-lane name.')
-    }
+    lines.push(`PASS: ${source} delivers all ${audit.expectedCount} names from ${example}`)
+    lines.push('      except the per-lane ones, and holds no per-lane name.')
     return lines.join('\n')
   }
   lines.push(`FAIL: ${source} is not the local environment ${example} expects.`)

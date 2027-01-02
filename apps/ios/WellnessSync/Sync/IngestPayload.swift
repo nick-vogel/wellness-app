@@ -16,23 +16,19 @@ struct IngestPayload: Encodable, Equatable, Sendable {
     /// Required when `dailyTotals` is non-empty, omitted when empty.
     let timeZone: String?
 
-    /// Always an array, even when empty: the contract answers an explicit
-    /// `null` with a 400.
+    // Both arrays are always sent, even empty: the contract answers an explicit
+    // `null` with a 400.
     let weights: [Weight]
-
-    /// Always an array, even when empty: the contract answers an explicit
-    /// `null` with a 400.
     let dailyTotals: [DailyTotalItem]
 
-    init(samples: [WeightSample], dailyTotals: [DailyTotal] = [], timeZone: String? = nil) {
-        self.timeZone = dailyTotals.isEmpty ? nil : timeZone
-        let dayZone = timeZone.flatMap(TimeZone.init(identifier:)) ?? .gmt
+    init(samples: [WeightSample], dailyTotals: [DailyTotal] = [], timeZone: TimeZone = .gmt) {
+        self.timeZone = dailyTotals.isEmpty ? nil : timeZone.identifier
         weights = samples.map {
             Weight(recordedAt: Self.recordedAt($0.startDate), weightKg: $0.kilograms)
         }
         self.dailyTotals = dailyTotals.map {
             DailyTotalItem(
-                dayStart: Self.dayStart($0.dayStart, in: dayZone),
+                dayStart: Self.dayStart($0.dayStart, in: timeZone),
                 activeEnergyKcal: $0.activeEnergyKcal,
                 steps: $0.steps
             )

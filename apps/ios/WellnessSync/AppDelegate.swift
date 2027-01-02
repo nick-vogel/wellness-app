@@ -4,7 +4,7 @@ import UIKit
 
 /// Wraps UIApplication's background task API so BackgroundDeliveryController
 /// can extend background wake time and clean up safely on expiration.
-struct UIKitBackgroundTaskAssertion: BackgroundTaskAssertion, @unchecked Sendable {
+struct UIKitBackgroundTaskAssertion: BackgroundTaskAssertion {
     private struct State {
         var identifier: UIBackgroundTaskIdentifier = .invalid
         var ended = false
@@ -60,6 +60,7 @@ final class AppContainer {
 
     let store: HKHealthStore
     let tokens: KeychainTokenStore
+    let accounts: UserDefaultsConnectedAccountStore
     let statusStore: UserDefaultsSyncStatusStore
     let engine: SyncEngine
     let backgroundDelivery: BackgroundDeliveryController
@@ -68,16 +69,19 @@ final class AppContainer {
     private(set) lazy var health = HealthModel(
         engine: engine,
         tokens: tokens,
+        accounts: accounts,
         statusStore: statusStore,
         authorization: authorization,
         backgroundDelivery: backgroundDelivery,
-        issuer: web,
+        page: web,
+        server: AppConfig.serverURL,
         offers: UserDefaultsConnectOfferStore(defaults: .standard)
     )
 
     private init() {
         store = HKHealthStore()
         tokens = KeychainTokenStore()
+        accounts = UserDefaultsConnectedAccountStore(defaults: .standard)
         statusStore = UserDefaultsSyncStatusStore(defaults: .standard)
         engine = SyncEngine(
             source: HealthKitWeightSource(store: store),
@@ -86,6 +90,7 @@ final class AppContainer {
             cursors: UserDefaultsCursorStore(defaults: .standard),
             dailyTotalsCursors: UserDefaultsDailyTotalsCursorStore(defaults: .standard),
             tokens: tokens,
+            accounts: accounts,
             status: statusStore,
             onFinish: { outcome in
                 Task { @MainActor in AppContainer.shared.syncFinished(outcome) }
@@ -94,7 +99,7 @@ final class AppContainer {
         backgroundDelivery = BackgroundDeliveryController(
             registrar: HealthKitObserverRegistrar(store: store),
             backgroundTasks: UIKitBackgroundTaskAssertion(),
-            trigger: engine,
+            engine: engine,
             statusStore: statusStore,
             authorizationStore: UserDefaultsAuthorizationRecordStore(defaults: .standard)
         )
@@ -114,19 +119,17 @@ final class AppContainer {
 
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    private var protectedDataObserver: (any NSObjectProtocol)?
-
     // Once Health authorization has been requested, Apple requires observer
     // queries to be executed synchronously inside didFinishLaunchingWithOptions
     // so background wakes find them registered before any scene activates. On a
-    // fresh install before authorization, start() waits until connectHealth().
+    // fresh install before authorization, start() waits for HealthModel.connect().
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         let backgroundDelivery = AppContainer.shared.backgroundDelivery
         backgroundDelivery.start()
-        protectedDataObserver = NotificationCenter.default.addObserver(
+        _ = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
             object: nil,
             queue: .main

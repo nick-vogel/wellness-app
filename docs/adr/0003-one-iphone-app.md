@@ -25,5 +25,6 @@ The web view holds a session cookie, so the app could sync with that. It doesn't
 - **Passkeys in the app depend on a file Apple fetches.** Apple reads it through its own servers when the app installs or updates. So the site must serve it before a build that needs it reaches a phone, and it must never redirect.
 - **The Simulator can't prove the passkey.** It has to be checked on a real phone against the live site. Safari keeps working whatever happens there.
 - **The app and the site share a small contract**: `apps/site/src/lib/iosApp.ts` and `apps/ios/WellnessSync/Web/WebBridge.swift`. An old app build meets a new site, so a change there has to keep working with the build on the phones.
+- **A phone holds one member's connection, and the page can be another's.** The token survives signing out, so the app keeps whose it is and asks the page who is signed in (#202, rules in `docs/specs/health-sync-api.md`).
 - **The bundle ID, target and folder keep the name WellnessSync.** Changing the bundle ID would make it a different app to iOS and lose the token, the cursors and the Health permission.
 - **A TestFlight build still stops working on day 90**, and now takes the app's icon with it. The site in Safari does not depend on it.

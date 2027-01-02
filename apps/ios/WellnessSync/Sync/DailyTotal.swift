@@ -34,28 +34,11 @@ struct CalendarDay: Codable, Equatable, Hashable, Comparable, Sendable {
         String(format: "%04d-%02d-%02d", year, month, day)
     }
 
+    /// Reads back what `isoDateString` wrote.
     init?(isoDateString: String) {
-        let parts = isoDateString.split(separator: "-", omittingEmptySubsequences: false)
-        guard
-            parts.count == 3,
-            parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
-            let year = Int(parts[0]),
-            let month = Int(parts[1]),
-            let day = Int(parts[2]),
-            year >= 1
-        else { return nil }
-        var utc = Calendar(identifier: .gregorian)
-        utc.timeZone = .gmt
-        guard let date = utc.date(from: DateComponents(year: year, month: month, day: day)) else {
-            return nil
-        }
-        let roundTrip = utc.dateComponents([.year, .month, .day], from: date)
-        guard roundTrip.year == year, roundTrip.month == month, roundTrip.day == day else {
-            return nil
-        }
-        self.year = year
-        self.month = month
-        self.day = day
+        let parts = isoDateString.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        self.init(year: parts[0], month: parts[1], day: parts[2])
     }
 
     static func < (lhs: CalendarDay, rhs: CalendarDay) -> Bool {
@@ -139,7 +122,7 @@ enum DailyTotalsAggregator {
 
     /// Merges active energy and step buckets into chronological daily totals
     /// aligned to local midnights in `calendar`, dropping any spillover bucket
-    /// before each metric's own window start.
+    /// before each metric's own window start, which is a start of day.
     static func merge(
         activeEnergy: [DailyMetricBucket],
         steps: [DailyMetricBucket],
@@ -148,8 +131,6 @@ enum DailyTotalsAggregator {
         stepsFrom stepsStart: Date,
         now: Date
     ) -> [DailyTotal] {
-        let energyWindowStart = calendar.startOfDay(for: activeEnergyStart)
-        let stepsWindowStart = calendar.startOfDay(for: stepsStart)
         var byDay: [CalendarDay: Accumulator] = [:]
 
         func accept(
@@ -161,19 +142,18 @@ enum DailyTotalsAggregator {
             let dayStart = calendar.startOfDay(for: bucket.startDate)
             guard dayStart >= windowStart else { return }
             let day = CalendarDay(dayStart, in: calendar)
-            guard day.year >= 1000 else { return }
             var current = byDay[day] ?? Accumulator(dayStart: dayStart)
             update(&current)
             byDay[day] = current
         }
 
         for bucket in activeEnergy {
-            accept(bucket, windowStart: energyWindowStart) { current in
+            accept(bucket, windowStart: activeEnergyStart) { current in
                 current.activeEnergyKcal = (current.activeEnergyKcal ?? 0) + bucket.value
             }
         }
         for bucket in steps {
-            accept(bucket, windowStart: stepsWindowStart) { current in
+            accept(bucket, windowStart: stepsStart) { current in
                 current.steps = (current.steps ?? 0) + bucket.value
             }
         }

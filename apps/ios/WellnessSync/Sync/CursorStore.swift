@@ -5,6 +5,7 @@ import Foundation
 protocol CursorStore: Sendable {
     func load() -> Data?
     func save(_ cursor: Data)
+    func clear()
 }
 
 // Apple: "The UserDefaults class is thread-safe." The SDK does not mark it
@@ -19,5 +20,9 @@ struct UserDefaultsCursorStore: CursorStore, @unchecked Sendable {
 
     func save(_ cursor: Data) {
         defaults.set(cursor, forKey: key)
+    }
+
+    func clear() {
+        defaults.removeObject(forKey: key)
     }
 }

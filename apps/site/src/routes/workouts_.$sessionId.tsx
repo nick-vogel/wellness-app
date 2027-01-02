@@ -1,10 +1,15 @@
-import { useCallback, useEffect, useState } from 'react'
-import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { createFileRoute, useNavigate } from '@tanstack/react-router'
 
 import { api } from '@/lib/api'
 import { humanDate } from '@/lib/dates'
+import { fetchHouseholdToday } from '@/lib/household'
+import { ErrorLine } from '@/components/ErrorLine'
+import { NavButton } from '@/components/NavButton'
 import { TimeFields } from '@/components/TimeFields'
 import {
+  filledSets,
+  halfFilledSetError,
   lastLine,
   lastSessionFor,
   memberIdOf,
@@ -13,16 +18,15 @@ import {
   secondsToParts,
   sessionTitle,
   type DurationParts,
-  type LastSession,
+  type LastLookup,
   type LoggedSession,
+  type SetInput,
 } from '@/lib/workouts'
 
-// One logged session (testing feedback 2026-07-09): view AND edit the actual
-// sets - own sessions only; the other member's are read-only (their write
-// access would reject anyway). Each exercise shows the prior session with
-// THIS session excluded (the AC 17 exclusion path's first real caller).
+// One logged session: view AND edit the actual sets - own sessions only; the
+// other member's are read-only (their write access would reject anyway). Each
+// exercise shows the prior session with THIS session excluded (AC 17).
 
-type SetInput = { reps: string; weight: string }
 // A strength entry edits sets; a cardio entry (distance/duration present on
 // the stored entry) edits distance + time instead.
 type EntryEdit = {
@@ -36,6 +40,8 @@ type EntryEdit = {
 
 export const Route = createFileRoute('/workouts_/$sessionId')({
   component: SessionView,
+  // Typed values belong to one session: a history jump to another starts over.
+  remountDeps: ({ params }) => params,
 })
 
 function SessionView() {
@@ -44,22 +50,38 @@ function SessionView() {
   const navigate = useNavigate()
   const [session, setSession] = useState<LoggedSession | null>(null)
   const [entries, setEntries] = useState<EntryEdit[]>([])
-  const [last, setLast] = useState<Record<number, LastSession | null | 'error'>>({})
+  const [last, setLast] = useState<Record<number, LastLookup>>({})
+  // The household's date, which "today" and "yesterday" compare with.
+  const [today, setToday] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notFound, setNotFound] = useState(false)
   const [busy, setBusy] = useState(false)
   const [saved, setSaved] = useState(false)
   const [deleteArmed, setDeleteArmed] = useState(false)
 
-  const load = useCallback(async () => {
-    const res = await api(`/session-logs/${sessionId}?depth=1`)
-    if (!res.ok) {
+  const edits = useRef(0)
+  const editEntries = (change: (prev: EntryEdit[]) => EntryEdit[]) => {
+    edits.current++
+    setSaved(false)
+    setEntries(change)
+  }
+
+  // An answer never replaces what was typed after `editsSeen`, which a slow
+  // reload behind a save would otherwise undo without a word.
+  const load = useCallback(async (editsSeen = edits.current) => {
+    const [res, householdToday] = await Promise.all([
+      api(`/session-logs/${sessionId}?depth=1`),
+      fetchHouseholdToday().catch(() => null),
+    ])
+    if (res.status === 404) {
       setNotFound(true)
       return
     }
+    if (!res.ok) throw new Error('could not load the session')
+    if (householdToday) setToday(householdToday)
     const doc = (await res.json()) as LoggedSession
     setSession(doc)
-    const edits: EntryEdit[] = (doc.entries ?? []).flatMap((entry) => {
+    const stored: EntryEdit[] = (doc.entries ?? []).flatMap((entry) => {
       if (typeof entry.exercise !== 'object') return []
       const isCardio = entry.distance != null || entry.durationSeconds != null
       return [
@@ -76,29 +98,28 @@ function SessionView() {
         },
       ]
     })
-    setEntries(edits)
+    if (edits.current === editsSeen) setEntries(stored)
     // Prior-session lines, excluding the session being viewed (AC 17).
     const memberId = memberIdOf(doc.member)
     void Promise.all(
-      edits.map(async (entry) => {
+      stored.map(async (entry) => {
         try {
           return [entry.exerciseId, await lastSessionFor(memberId, entry.exerciseId, doc.id)] as const
         } catch {
           return [entry.exerciseId, 'error'] as const
         }
       }),
-    ).then((pairs) => setLast(Object.fromEntries(pairs)))
+    ).then((pairs) => setLast((prev) => ({ ...prev, ...Object.fromEntries(pairs) })))
   }, [sessionId])
 
   useEffect(() => {
-    void load().catch(() => setNotFound(true))
+    load().catch((e: Error) => setError(e.message))
   }, [load])
 
   const isMine = session !== null && me !== null && memberIdOf(session.member) === me.id
 
   const setField = (exerciseId: number, index: number, field: keyof SetInput, value: string) => {
-    setSaved(false)
-    setEntries((prev) =>
+    editEntries((prev) =>
       prev.map((entry) =>
         entry.exerciseId === exerciseId
           ? {
@@ -111,8 +132,7 @@ function SessionView() {
   }
 
   const addSet = (exerciseId: number) => {
-    setSaved(false)
-    setEntries((prev) =>
+    editEntries((prev) =>
       prev.map((entry) =>
         entry.exerciseId === exerciseId
           ? { ...entry, sets: [...entry.sets, { reps: '', weight: '' }] }
@@ -122,8 +142,7 @@ function SessionView() {
   }
 
   const removeSet = (exerciseId: number, index: number) => {
-    setSaved(false)
-    setEntries((prev) =>
+    editEntries((prev) =>
       prev.map((entry) =>
         entry.exerciseId === exerciseId
           ? { ...entry, sets: entry.sets.filter((_, i) => i !== index) }
@@ -133,21 +152,15 @@ function SessionView() {
   }
 
   const save = async () => {
-    // A half-filled set is a mistake, not an intent - block instead of
-    // silently dropping it (review advisory). Fully blank sets are dropped;
-    // blanking ALL of an exercise's sets removes that exercise.
     for (const entry of entries) {
       if (entry.kind === 'cardio') continue
-      const half = entry.sets.findIndex(
-        (set) => (set.reps === '') !== (set.weight === ''),
-      )
-      if (half !== -1) {
-        setError(
-          `${entry.name} set ${half + 1} needs both reps and weight (or clear both to drop it).`,
-        )
+      const halfFilled = halfFilledSetError(entry.name, entry.sets)
+      if (halfFilled) {
+        setError(halfFilled)
         return
       }
     }
+    // Blanking ALL of an exercise's sets removes that exercise.
     const body = entries.flatMap((entry) => {
       if (entry.kind === 'cardio') {
         const seconds = partsToSeconds(entry.duration)
@@ -160,9 +173,7 @@ function SessionView() {
           },
         ]
       }
-      const filled = entry.sets
-        .filter((set) => set.reps !== '' && set.weight !== '')
-        .map((set) => ({ reps: Number(set.reps), weight: Number(set.weight) }))
+      const filled = filledSets(entry.sets)
       return filled.length > 0 ? [{ exercise: entry.exerciseId, sets: filled }] : []
     })
     if (body.length === 0) {
@@ -171,15 +182,17 @@ function SessionView() {
     }
     setBusy(true)
     setError(null)
+    setSaved(false)
+    const editsSent = edits.current
     try {
-      const res = await api(`/session-logs/${sessionId}`, {
+      const res = await api(`/session-logs/${sessionId}?depth=0`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ entries: body }),
       })
       if (!res.ok) throw new Error('could not save the session')
-      setSaved(true)
-      await load()
+      if (edits.current === editsSent) setSaved(true)
+      await load(editsSent)
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -195,7 +208,7 @@ function SessionView() {
     setBusy(true)
     setError(null)
     try {
-      const res = await api(`/session-logs/${sessionId}`, { method: 'DELETE' })
+      const res = await api(`/session-logs/${sessionId}?depth=0`, { method: 'DELETE' })
       if (!res.ok) throw new Error('could not delete the session')
       void navigate({ to: '/workouts' })
     } catch (e) {
@@ -212,46 +225,28 @@ function SessionView() {
           {session ? sessionTitle(session) : 'Session'}
         </h1>
         <nav className="flex items-center gap-3">
-          <Link
-            to="/"
-            className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-          >
-            Today
-          </Link>
-          <Link
-            to="/workouts"
-            className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-          >
-            Workouts
-          </Link>
+          <NavButton to="/">Today</NavButton>
+          <NavButton to="/workouts">Workouts</NavButton>
         </nav>
       </header>
 
-      {error ? (
-        <p role="alert" className="rounded-lg border border-red-300 bg-red-50 p-3 text-sm">
-          {error}
-        </p>
-      ) : null}
+      {error && !(session && isMine) ? <ErrorLine message={error} /> : null}
 
       {notFound ? (
         <p className="text-sm text-neutral-500">This session does not exist (anymore).</p>
       ) : session === null ? (
-        <p className="animate-pulse text-sm text-neutral-500" role="status">
-          Loading the session...
-        </p>
+        error ? null : (
+          <p className="animate-pulse text-sm text-neutral-500" role="status">
+            Loading the session...
+          </p>
+        )
       ) : (
         <>
           <p className="text-sm text-neutral-600">
-            <span className="capitalize">{humanDate(session.date)}</span>
+            <span className="capitalize">{humanDate(session.date, today)}</span>
             {nameOf(session.program, '') ? ` · ${nameOf(session.program, '')}` : ''}
             {!isMine ? ' · logged by the other member (read-only)' : ''}
           </p>
-
-          {saved ? (
-            <p role="status" className="rounded-lg border border-indigo-300 bg-indigo-100 p-3 text-sm">
-              Session updated.
-            </p>
-          ) : null}
 
           <div className="flex flex-col gap-4">
             {entries.map((entry) => (
@@ -259,7 +254,7 @@ function SessionView() {
                 <legend className="rounded bg-indigo-50 px-2 text-base font-medium shadow-sm">
                   {entry.name}
                 </legend>
-                <p className="mb-2 text-sm text-neutral-500">{lastLine(last[entry.exerciseId])}</p>
+                <p className="mb-2 text-sm text-neutral-500">{lastLine(last[entry.exerciseId], today)}</p>
                 {entry.kind === 'cardio' ? (
                   <div className="flex items-end gap-2">
                     <label className="flex flex-1 flex-col gap-1 text-sm">
@@ -272,8 +267,7 @@ function SessionView() {
                         value={entry.distance}
                         disabled={!isMine}
                         onChange={(e) => {
-                          setSaved(false)
-                          setEntries((prev) =>
+                          editEntries((prev) =>
                             prev.map((it) =>
                               it.exerciseId === entry.exerciseId
                                 ? { ...it, distance: e.target.value }
@@ -288,8 +282,7 @@ function SessionView() {
                       value={entry.duration}
                       disabled={!isMine}
                       onChange={(next) => {
-                        setSaved(false)
-                        setEntries((prev) =>
+                        editEntries((prev) =>
                           prev.map((it) =>
                             it.exerciseId === entry.exerciseId ? { ...it, duration: next } : it,
                           ),
@@ -357,6 +350,12 @@ function SessionView() {
 
           {isMine ? (
             <div className="flex flex-col gap-2">
+              {saved ? (
+                <p role="status" className="rounded-lg border border-indigo-300 bg-indigo-100 p-3 text-sm">
+                  Session updated.
+                </p>
+              ) : null}
+              {error ? <ErrorLine message={error} /> : null}
               <button
                 type="button"
                 disabled={busy}

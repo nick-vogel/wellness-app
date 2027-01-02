@@ -6,19 +6,24 @@ import type { Dinner, Food, User } from '@/payload-types'
 
 let payload: Payload
 let member: User
+let otherMember: User
 
 const plainFood = (name: string, macros?: Partial<Food['macros']>) => ({
   name,
   macros: { calories: 100, protein: 10, carbs: 10, fat: 2, fiber: 1, ...macros },
 })
 
-describe('food model validations (phase 2 step 1)', () => {
+describe('food model validations', () => {
   beforeAll(async () => {
     const payloadConfig = await config
     payload = await getPayload({ config: payloadConfig })
     member = await payload.create({
       collection: 'users',
       data: { name: 'Step1 Member', email: 'step1-member@test.local' },
+    })
+    otherMember = await payload.create({
+      collection: 'users',
+      data: { name: 'Step1 Other', email: 'step1-other@test.local' },
     })
   })
 
@@ -161,6 +166,70 @@ describe('food model validations (phase 2 step 1)', () => {
     ).rejects.toThrow(/referenced by combos: "Delete Guard Combo"/)
   })
 
+  it('a combo made plain lets go of its components, and a renamed one keeps them', async () => {
+    const component = await payload.create({
+      collection: 'foods',
+      data: plainFood('Let Go Base'),
+    })
+    const combo = await payload.create({
+      collection: 'foods',
+      data: { name: 'Let Go Combo', isCombo: true, components: [{ food: component.id, qty: 2 }] },
+    })
+    const components = async () =>
+      (await payload.findByID({ collection: 'foods', id: combo.id, depth: 0 })).components?.map(
+        ({ food, qty }) => [food, qty],
+      )
+
+    await payload.update({ collection: 'foods', id: combo.id, data: { name: 'Let Go Bowl' } })
+    expect(await components()).toEqual([[component.id, 2]])
+
+    await payload.update({
+      collection: 'foods',
+      id: combo.id,
+      data: { isCombo: false, macros: plainFood('').macros },
+    })
+    expect(await components()).toEqual([])
+    const deleted = await payload.delete({ collection: 'foods', id: component.id })
+    expect(deleted.id).toBe(component.id)
+  })
+
+  it('any save of a plain food clears the ingredients left on it and on the day rows that serve it', async () => {
+    const component = await payload.create({
+      collection: 'foods',
+      data: plainFood('Leftover Base'),
+    })
+    const food = await payload.create({
+      collection: 'foods',
+      data: { name: 'Leftover Combo', isCombo: true, components: [{ food: component.id, qty: 2 }] },
+    })
+    const row = await payload.create({
+      collection: 'check-offs',
+      data: {
+        member: member.id,
+        date: '2026-01-25',
+        food: food.id,
+        qty: 1,
+        comboOverride: [{ food: component.id, qty: 3 }],
+      },
+    })
+    // The adapter call skips the hooks, which leaves both lists behind.
+    await payload.db.updateOne({
+      collection: 'foods',
+      id: food.id,
+      data: { isCombo: false, macros: plainFood('').macros },
+    })
+    await expect(payload.delete({ collection: 'foods', id: component.id })).rejects.toThrow(
+      /combos: "Leftover Combo"; a combo changed on a member's day/,
+    )
+
+    await payload.update({ collection: 'foods', id: food.id, data: { name: 'Leftover Plain' } })
+
+    const stored = await payload.findByID({ collection: 'check-offs', id: row.id, depth: 0 })
+    expect(stored).toMatchObject({ food: food.id, qty: 1, comboOverride: [] })
+    const deleted = await payload.delete({ collection: 'foods', id: component.id })
+    expect(deleted.id).toBe(component.id)
+  })
+
   it('rejects deleting a food referenced by a day-template row, naming the template', async () => {
     const food = await payload.create({
       collection: 'foods',
@@ -299,6 +368,20 @@ describe('food model validations (phase 2 step 1)', () => {
       },
     })
     expect(other.title).toBe('Step1 Member - Dup Dinner - without gate')
+
+    // So is the other member, and a signed-in member may save it for them.
+    const forOther = await payload.create({
+      collection: 'meal-day-templates',
+      data: {
+        member: otherMember.id,
+        dinner: dinner.id,
+        withGate: true,
+        rows: [{ mealSlot: '2', food: food.id, qty: 1 }],
+      },
+      user: member,
+      overrideAccess: false,
+    })
+    expect(forOther.title).toBe('Step1 Other - Dup Dinner - with gate')
   })
 
   it('blocks deleting a dinner referenced by a template', async () => {
@@ -375,11 +458,85 @@ describe('food model validations (phase 2 step 1)', () => {
     ])
   })
 
-  it('rejects anonymous access to the new collections', async () => {
-    for (const collection of ['foods', 'dinners', 'meal-day-templates'] as const) {
+  it('rejects anonymous reads and writes on foods, dinners and day templates', async () => {
+    const refused = { status: 403 }
+    const food = await payload.create({ collection: 'foods', data: plainFood('Anon Target Food') })
+    const dinner = await payload.create({
+      collection: 'dinners',
+      data: { name: 'Anon Target Dinner' },
+    })
+    const template = await payload.create({
+      collection: 'meal-day-templates',
+      data: { member: member.id, dinner: dinner.id, withGate: false },
+    })
+
+    await expect(
+      payload.update({
+        collection: 'foods',
+        id: food.id,
+        data: { name: 'Anon Rename' },
+        overrideAccess: false,
+      }),
+      'update foods',
+    ).rejects.toMatchObject(refused)
+    await expect(
+      payload.update({
+        collection: 'dinners',
+        id: dinner.id,
+        data: { name: 'Anon Rename' },
+        overrideAccess: false,
+      }),
+      'update dinners',
+    ).rejects.toMatchObject(refused)
+    await expect(
+      payload.update({
+        collection: 'meal-day-templates',
+        id: template.id,
+        data: { withGate: true },
+        overrideAccess: false,
+      }),
+      'update meal-day-templates',
+    ).rejects.toMatchObject(refused)
+
+    for (const [collection, id] of [
+      ['foods', food.id],
+      ['dinners', dinner.id],
+      ['meal-day-templates', template.id],
+    ] as const) {
       await expect(
         payload.find({ collection, overrideAccess: false }),
-      ).rejects.toThrow()
+        `read ${collection}`,
+      ).rejects.toMatchObject(refused)
+      await expect(
+        payload.delete({ collection, id, overrideAccess: false }),
+        `delete ${collection}`,
+      ).rejects.toMatchObject(refused)
     }
+
+    // Valid data, so only the access rule can refuse it.
+    await expect(
+      payload.create({
+        collection: 'foods',
+        data: plainFood('Anon Food'),
+        overrideAccess: false,
+      }),
+      'create foods',
+    ).rejects.toMatchObject(refused)
+    await expect(
+      payload.create({
+        collection: 'dinners',
+        data: { name: 'Anon Dinner' },
+        overrideAccess: false,
+      }),
+      'create dinners',
+    ).rejects.toMatchObject(refused)
+    await expect(
+      payload.create({
+        collection: 'meal-day-templates',
+        data: { member: member.id, dinner: dinner.id, withGate: true },
+        overrideAccess: false,
+      }),
+      'create meal-day-templates',
+    ).rejects.toMatchObject(refused)
   })
 })

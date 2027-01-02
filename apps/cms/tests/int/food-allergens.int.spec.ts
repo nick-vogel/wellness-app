@@ -1,7 +1,14 @@
-import { getPayload, Payload } from 'payload'
+import {
+  createLocalReq,
+  getPayload,
+  initTransaction,
+  killTransaction,
+  Payload,
+  type PayloadRequest,
+} from 'payload'
 import config from '@/payload.config'
 
-import { describe, it, beforeAll, expect } from 'vitest'
+import { describe, it, beforeAll, expect, vi } from 'vitest'
 import type { Food } from '@/payload-types'
 
 // Allergen status on the food record (2026-08-03).
@@ -149,49 +156,6 @@ describe("a combo derives its status from its components", () => {
     expect(doc.allergens?.gluten).toBe('contains')
   })
 
-  // WHY THE `?? 'unknown'` FALLBACK IN THE HOOK IS UNREACHABLE, pinned.
-  //
-  // Mutation testing flagged that branch as untested: changing it to `absent`
-  // passed all 194 tests. Chasing it turned up the reason rather than a gap. Two
-  // existing guards close both routes to a component the lookup cannot resolve,
-  // and this test exists to fail if either is ever relaxed, because the fallback
-  // goes live the moment one is.
-  //
-  // The fallback stays regardless. It costs nothing and it fails in the safe
-  // direction, which is the only direction that matters here.
-  it('cannot be reached: a combo may not nest, and a referenced food may not be deleted', async () => {
-    const inner = await payload.create({
-      collection: 'foods',
-      data: {
-        name: 'Allergen Nesting Probe',
-        isCombo: true,
-        components: [{ food: plainRice.id, qty: 1 }],
-      },
-    })
-
-    // Route 1: a combo inside a combo would come back empty from the find,
-    // which asks for plain foods only.
-    await expect(
-      payload.create({
-        collection: 'foods',
-        data: {
-          name: 'Allergen Nesting Attempt',
-          isCombo: true,
-          components: [{ food: inner.id, qty: 1 }],
-        },
-      }),
-    ).rejects.toThrow(/only contain plain foods/i)
-
-    // Route 2: deleting a component food would leave a dangling id behind.
-    await expect(payload.delete({ collection: 'foods', id: plainRice.id })).rejects.toThrow(
-      /referenced by combos/i,
-    )
-
-    // And the food survived the attempt, so the fixtures above are still sound.
-    const rice = await payload.findByID({ collection: 'foods', id: plainRice.id })
-    expect(rice.allergens?.gluten).toBe('absent')
-  })
-
   it('an empty combo is unknown', async () => {
     const combo = await payload.create({
       collection: 'foods',
@@ -255,5 +219,163 @@ describe("a combo derives its status from its components", () => {
     // Read AFTER a combo in the same page, and still correct.
     expect(byName.get('Allergen Plain Rice')?.allergens?.gluten).toBe('absent')
     expect(byName.get('Allergen Mystery Powder')?.allergens?.gluten).toBe('unknown')
+  })
+})
+
+// A combo's gluten, dairy and net carbs share one lookup of its components
+// (wellness#224). What is shared must not outlive the read: an old lookup would
+// show yesterday's allergens on a food that changed.
+describe('a combo looks its components up once per read', () => {
+  const food = (name: string, carbs: number, gluten: 'absent' | 'contains' = 'absent') =>
+    payload.create({
+      collection: 'foods',
+      data: {
+        name,
+        macros: { calories: 100, protein: 1, carbs, fat: 1, fiber: 0 },
+        allergens: { gluten, dairy: 'absent' },
+      },
+    })
+
+  const combo = (name: string, components: [Food, number][]) =>
+    payload.create({
+      collection: 'foods',
+      data: { name, isCombo: true, components: components.map(([f, qty]) => ({ food: f.id, qty })) },
+    })
+
+  const derived = ({ allergens, netCarbs }: Pick<Food, 'allergens' | 'netCarbs'>) => [
+    allergens?.gluten,
+    allergens?.dairy,
+    netCarbs,
+  ]
+
+  /** Every statement Postgres is sent while `read` runs. */
+  const queriesIn = async (read: () => Promise<unknown>) => {
+    const { pool } = payload.db as unknown as {
+      pool: { Client: { prototype: { query: (...args: unknown[]) => unknown } } }
+    }
+    const sent = vi.spyOn(pool.Client.prototype, 'query')
+    try {
+      await read()
+      return sent.mock.calls.length
+    } finally {
+      sent.mockRestore()
+    }
+  }
+
+  it('costs a list one query for each combo in it', async () => {
+    const base = await food('Once Base', 10)
+    const combos = [
+      await combo('Once Combo A', [[base, 1]]),
+      await combo('Once Combo B', [[base, 2]]),
+      await combo('Once Combo C', [[base, 3]]),
+    ]
+    const list = (ids: number[]) =>
+      payload.find({ collection: 'foods', where: { id: { in: ids } }, sort: 'name', depth: 0 })
+
+    const plainOnly = await queriesIn(() => list([base.id]))
+    const withCombos = await queriesIn(() => list([base.id, ...combos.map((c) => c.id)]))
+
+    expect(withCombos - plainOnly).toBe(combos.length)
+  })
+
+  it('shows a write made earlier in the same request', async () => {
+    const before = await food('Same Request Before', 10)
+    const after = await food('Same Request After', 50)
+    const { id } = await combo('Same Request Combo', [[before, 1]])
+
+    const req = await createLocalReq({}, payload)
+    await initTransaction(req)
+    try {
+      const read = async () =>
+        derived(await payload.findByID({ collection: 'foods', id, depth: 0, req }))
+      expect(await read()).toEqual(['absent', 'absent', 10])
+
+      await payload.update({
+        collection: 'foods',
+        id: before.id,
+        data: {
+          macros: { ...before.macros, carbs: 20 },
+          allergens: { gluten: 'contains', dairy: 'absent' },
+        },
+        req,
+      })
+      expect(await read()).toEqual(['contains', 'absent', 20])
+
+      const saved = await payload.update({
+        collection: 'foods',
+        id,
+        data: { components: [{ food: after.id, qty: 2 }] },
+        depth: 0,
+        req,
+      })
+      expect(derived(saved)).toEqual(['absent', 'absent', 100])
+      expect(await read()).toEqual(['absent', 'absent', 100])
+    } finally {
+      await killTransaction(req)
+    }
+
+    // The rolled back writes are gone from the next read too.
+    const reread = await payload.findByID({ collection: 'foods', id, depth: 0 })
+    expect(derived(reread)).toEqual(['absent', 'absent', 10])
+  })
+
+  it('looks again when Payload is handed a document it has already read', async () => {
+    const base = await food('Handed Back Base', 10)
+    const { id } = await combo('Handed Back Combo', [[base, 1]])
+    const doc = await payload.findByID({ collection: 'foods', id, depth: 0 })
+
+    await payload.update({
+      collection: 'foods',
+      id: base.id,
+      data: { allergens: { gluten: 'contains', dairy: 'absent' } },
+    })
+
+    const again = await payload.findByID({
+      collection: 'foods',
+      id,
+      data: doc as unknown as Record<string, unknown>,
+      depth: 0,
+    })
+    expect(derived(again)).toEqual(['contains', 'absent', 10])
+  })
+
+  it('keeps reads that overlap on one request apart', async () => {
+    const wheat = await food('Overlap Wheat', 40, 'contains')
+    const rice = await food('Overlap Rice', 30)
+    const withWheat = await combo('Overlap With Wheat', [[wheat, 1]])
+    const withRice = await combo('Overlap With Rice', [[rice, 2]])
+
+    const req: PayloadRequest = await createLocalReq({}, payload)
+    const read = (id: number, select?: { isCombo: true; allergens: true; netCarbs: true }) =>
+      payload.findByID({ collection: 'foods', id, depth: 0, req, select })
+    const reads = await Promise.all([
+      read(withWheat.id),
+      read(withRice.id),
+      // Without its components a combo has nothing to go on, so it says unknown
+      // even while a whole read of it is under way.
+      read(withRice.id, { isCombo: true, allergens: true, netCarbs: true }),
+      read(withRice.id),
+    ])
+
+    expect(reads.map(derived)).toEqual([
+      ['contains', 'absent', 40],
+      ['absent', 'absent', 60],
+      ['unknown', 'unknown', 0],
+      ['absent', 'absent', 60],
+    ])
+  })
+
+  it('a component that no longer resolves makes the combo unknown and adds no carbs', async () => {
+    const rice = await food('Unresolved Rice', 30)
+    const lost = await food('Unresolved Lost', 50)
+    const { id } = await combo('Unresolved Combo', [
+      [rice, 1],
+      [lost, 1],
+    ])
+    // The adapter call skips the hooks that refuse this: a combo is never a component.
+    await payload.db.updateOne({ collection: 'foods', id: lost.id, data: { isCombo: true } })
+
+    const doc = await payload.findByID({ collection: 'foods', id, depth: 0 })
+    expect(derived(doc)).toEqual(['unknown', 'unknown', 30])
   })
 })

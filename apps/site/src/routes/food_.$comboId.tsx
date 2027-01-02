@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { createFileRoute, Link, useRouter } from '@tanstack/react-router'
 
-import { PUBLIC_API_BASE } from '@/lib/api'
+import { ErrorLine } from '@/components/ErrorLine'
+import { api } from '@/lib/api'
+import { formatQty } from '@/lib/format'
 
 // Combo detail (v2 AC 8, AC 9): what is actually inside a combo, and what each
 // component contributes. Read-only.
@@ -35,8 +37,6 @@ export const Route = createFileRoute('/food_/$comboId')({
   }),
 })
 
-const formatQty = (qty: number) => (Number.isInteger(qty) ? String(qty) : qty.toFixed(2))
-
 function ComboDetailView() {
   const { comboId } = Route.useParams()
   const { rowId } = Route.useSearch()
@@ -46,9 +46,7 @@ function ComboDetailView() {
 
   const load = useCallback(async () => {
     const query = rowId ? `?rowId=${rowId}` : ''
-    const res = await fetch(`${PUBLIC_API_BASE}/combos/${comboId}${query}`, {
-      credentials: 'include',
-    })
+    const res = await api(`/combos/${comboId}${query}`)
     if (!res.ok) throw new Error('could not load this food')
     setDetail((await res.json()) as ComboDetail)
   }, [comboId, rowId])
@@ -71,7 +69,7 @@ function ComboDetailView() {
         </button>
       </div>
 
-      {error ? <p className="text-sm text-red-700">{error}</p> : null}
+      {error ? <ErrorLine message={error} /> : null}
 
       {detail && !detail.isCombo ? (
         <section className="flex flex-col gap-2" data-testid="not-a-combo">

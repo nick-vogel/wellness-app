@@ -1,11 +1,11 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
-import { describe, it, beforeAll, afterAll, expect } from 'vitest'
+import { describe, it, beforeAll, afterAll, expect, vi } from 'vitest'
 import type { Dinner, Food, MealDayTemplate, MemberDay, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
-import { todayInHousehold } from '@/lib/day'
+import { rowsToday, setChecked, today } from './helpers/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // Phase 1 step 3 gate (per-member days spec AC 2-6): answers and state
 // against per-member day records. One member's answers can never generate,
@@ -24,35 +24,11 @@ let eggs: Food
 let chicken: Food
 let rice: Food
 
-const endpoint = (path: string, method: string) => {
-  const found = dailyEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
+const postAnswers = (user: User | null, body: unknown) =>
+  callEndpoint('/daily/answers', 'post', user, body)
 
-const makeReq = async (
-  user: User | null,
-  opts: { body?: unknown; query?: Record<string, string> } = {},
-): Promise<PayloadRequest> => {
-  const req = await createLocalReq({ user: user ?? undefined }, payload)
-  ;(req as { query?: unknown }).query = opts.query ?? {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => opts.body ?? {}
-  return req
-}
-
-const postAnswers = async (user: User | null, body: unknown) => {
-  const res = await endpoint('/daily/answers', 'post').handler(
-    await makeReq(user, { body }),
-  )
-  return { status: res.status, body: await res.json() }
-}
-
-const getState = async (user: User | null, date?: string) => {
-  const res = await endpoint('/daily/state', 'get').handler(
-    await makeReq(user, { query: date ? { date } : {} }),
-  )
-  return { status: res.status, body: await res.json() }
-}
+const getState = (user: User | null) =>
+  callEndpoint('/daily/state', 'get', user)
 
 const idOf = (value: unknown): string | number | undefined => {
   if (value && typeof value === 'object' && 'id' in value) {
@@ -70,20 +46,6 @@ type StateRow = {
   macros: Record<string, number>
 }
 
-const today = () => todayInHousehold('America/New_York')
-
-const rowsInDb = async (member: User) =>
-  (
-    await payload.find({
-      collection: 'check-offs',
-      where: {
-        and: [{ member: { equals: member.id } }, { date: { equals: today() } }],
-      },
-      depth: 0,
-      limit: 100,
-    })
-  ).docs
-
 const dayInDb = async (member: User): Promise<MemberDay | null> =>
   (
     await payload.find({
@@ -98,10 +60,8 @@ const dayInDb = async (member: User): Promise<MemberDay | null> =>
 
 // The full observable snapshot of a member's day the incident test compares.
 const daySnapshot = async (member: User) => {
-  const rows = await rowsInDb(member)
-  return rows
-    .map((r) => ({ id: r.id, food: idOf(r.food), checked: Boolean(r.checked) }))
-    .sort((a, b) => a.id - b.id)
+  const rows = await rowsToday(member)
+  return rows.map((r) => ({ id: r.id, food: idOf(r.food), checked: Boolean(r.checked) }))
 }
 
 describe('daily endpoints (per-member answers + state)', () => {
@@ -218,11 +178,11 @@ describe('daily endpoints (per-member answers + state)', () => {
     // Sam has NO member-day, no rows, nothing: Alex answering created
     // exactly one record, his own.
     expect(await dayInDb(sam)).toBeNull()
-    expect(await rowsInDb(sam)).toHaveLength(0)
+    expect(await rowsToday(sam)).toHaveLength(0)
 
     // POST generates nothing (rows arrive on the member's own state GET) and
     // never stamps.
-    expect(await rowsInDb(alex)).toHaveLength(0)
+    expect(await rowsToday(alex)).toHaveLength(0)
     const alexDay = await dayInDb(alex)
     expect(alexDay?.generatedFor?.generated ?? false).toBe(false)
   })
@@ -237,7 +197,7 @@ describe('daily endpoints (per-member answers + state)', () => {
     })
     // Informational only: no member-day was created for Sam, no rows.
     expect(await dayInDb(sam)).toBeNull()
-    expect(await rowsInDb(sam)).toHaveLength(0)
+    expect(await rowsToday(sam)).toHaveLength(0)
   })
 
   it('gate never pre-fills, and generation waits for BOTH own answers (AC 4, 5)', async () => {
@@ -272,16 +232,36 @@ describe('daily endpoints (per-member answers + state)', () => {
 
     // Totals: oats 150 + chicken 120 + rice 2x200 = 670 calories; deltas vs
     // Alex's targets (670 - 2023 = -1353).
-    expect(state.body.totals.calories).toBe(670)
+    expect(state.body.totals.planned.calories).toBe(670)
     expect(state.body.deltas.calories).toBe(670 - 2023)
     // Net carbs: oats max(0,27-4)=23 + chicken 0 + rice 2x45-2x1=88 -> 111.
-    expect(state.body.totals.netCarbs).toBe(111)
+    expect(state.body.totals.planned.netCarbs).toBe(111)
   })
 
   it('state: a second GET with unchanged answers regenerates nothing', async () => {
     const before = (await getState(alex)).body.rows as StateRow[]
     const again = (await getState(alex)).body.rows as StateRow[]
     expect(again.map((r) => r.id).sort()).toEqual(before.map((r) => r.id).sort())
+  })
+
+  it('state: a settled day is read once, with no count and no template rows (wellness#222)', async () => {
+    // Every statement reaches Postgres through this method, whoever built it.
+    const { pool } = payload.db as unknown as {
+      pool: { Client: { prototype: { query: (statement: string | { text: string }) => unknown } } }
+    }
+    const query = vi.spyOn(pool.Client.prototype, 'query')
+    let ran: string[]
+    try {
+      expect((await getState(alex)).status).toBe(200)
+      ran = query.mock.calls.map(([statement]) =>
+        typeof statement === 'string' ? statement : statement.text,
+      )
+    } finally {
+      query.mockRestore()
+    }
+    expect(ran.filter((text) => text.includes('from "member_days"'))).toHaveLength(1)
+    expect(ran.filter((text) => /\bcount\(/i.test(text))).toEqual([])
+    expect(ran.filter((text) => text.includes('"meal_day_templates_rows"'))).toEqual([])
   })
 
   it('answers POST after a stamp exists leaves the stamp untouched', async () => {
@@ -298,15 +278,9 @@ describe('daily endpoints (per-member answers + state)', () => {
     // model contradicted.
 
     // A (Alex) has a generated day; he checks one row off (he ate it).
-    const alexRows = await rowsInDb(alex)
+    const alexRows = await rowsToday(alex)
     const oatsRow = alexRows.find((r) => idOf(r.food) === oats.id)!
-    await payload.update({
-      collection: 'check-offs',
-      id: oatsRow.id,
-      data: { checked: true },
-      user: alex,
-      overrideAccess: false,
-    })
+    await setChecked(alex, oatsRow.id)
     const before = await daySnapshot(alex)
     const beforeDay = await dayInDb(alex)
 
@@ -333,17 +307,11 @@ describe('daily endpoints (per-member answers + state)', () => {
   it('AC 11 verbatim: checked survives (both variants + old-only), unchecked replaced', async () => {
     // From the incident test, Alex's oats row is checked. Also check chicken
     // (in both variants); leave rice unchecked.
-    const rows = await rowsInDb(alex)
+    const rows = await rowsToday(alex)
     const chickenRow = rows.find((r) => idOf(r.food) === chicken.id)!
     const oatsRow = rows.find((r) => idOf(r.food) === oats.id)!
     const oldRiceRow = rows.find((r) => idOf(r.food) === rice.id)!
-    await payload.update({
-      collection: 'check-offs',
-      id: chickenRow.id,
-      data: { checked: true },
-      user: alex,
-      overrideAccess: false,
-    })
+    await setChecked(alex, chickenRow.id)
 
     // Alex flips HIS OWN gate answer; his next GET regenerates HIS day.
     await postAnswers(alex, { gateAnswer: 'no' })
@@ -363,7 +331,7 @@ describe('daily endpoints (per-member answers + state)', () => {
     expect(oatsAfter[0].id).toBe(oatsRow.id)
     expect(oatsAfter[0].checked).toBe(true)
     // eggs 70 + chicken 120 + rice 400 + surviving oats 150 = 740.
-    expect(state.body.totals.calories).toBe(740)
+    expect(state.body.totals.planned.calories).toBe(740)
 
     // Unchecked rice was deleted and reinserted from the new variant.
     const riceAfter = after.filter((r) => r.food.id === rice.id)
@@ -383,7 +351,7 @@ describe('daily endpoints (per-member answers + state)', () => {
   })
 
   it('admin template edits never touch generated rows', async () => {
-    const before = await rowsInDb(alex)
+    const before = await rowsToday(alex)
     const template = (
       await payload.find({
         collection: 'meal-day-templates',
@@ -421,7 +389,7 @@ describe('daily endpoints (per-member answers + state)', () => {
       dinner: 'Endpoint Pizza',
       gateAnswer: 'no',
     })
-    expect(await rowsInDb(sam)).toHaveLength(0)
+    expect(await rowsToday(sam)).toHaveLength(0)
     // Alex is on (tacos, no) and HAS that template; no marker for him.
     const alexState = await getState(alex)
     expect(alexState.body.noTemplate).toBeNull()
@@ -500,11 +468,10 @@ describe('daily endpoints (per-member answers + state)', () => {
     expect(riceRows).toHaveLength(1)
     expect(riceRows[0].qty).toBe(1.5)
     // Same macros as two flat rows: 1.5 x 200 kcal + 2 x 70 kcal.
-    expect(state.body.totals.calories).toBe(1.5 * 200 + 2 * 70)
+    expect(state.body.totals.planned.calories).toBe(1.5 * 200 + 2 * 70)
   })
 
-  it('rejects a malformed date param and a bad gateAnswer', async () => {
-    expect((await getState(alex, 'not-a-date')).status).toBe(400)
+  it('rejects a bad gateAnswer', async () => {
     expect((await postAnswers(alex, { gateAnswer: 'maybe' })).status).toBe(400)
   })
 })

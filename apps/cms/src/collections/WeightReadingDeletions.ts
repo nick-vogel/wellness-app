@@ -1,11 +1,6 @@
 import type { CollectionConfig } from 'payload'
 
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
+import { idOf } from '../lib/idOf'
 
 const ownRows = ({ req }: { req: { user?: { id: string | number } | null } }) =>
   req.user ? { member: { equals: req.user.id } } : false

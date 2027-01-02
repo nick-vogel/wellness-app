@@ -22,7 +22,7 @@ import type { CollectionConfig } from 'payload'
 // NOTHING HERE WRITES TO `foods`. Turning an entry into a food is slice two
 // (#32), and it goes through the existing confirm-and-correct form.
 
-const STATUS_OPTIONS = [
+export const STATUS_OPTIONS = [
   { label: 'Listed as an ingredient', value: 'contains' },
   { label: 'May be present in traces', value: 'traces' },
   { label: 'Not listed in Open Food Facts', value: 'absent' },

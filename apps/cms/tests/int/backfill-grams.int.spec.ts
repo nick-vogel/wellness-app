@@ -8,12 +8,10 @@ import { backfillGrams } from '@/lib/backfillGrams'
 
 // v2 phase 4, step 3: the script that WRITES production food rows.
 //
-// THE THING THIS FILE EXISTS FOR: `Foods`' afterChange hook clears comboOverride
-// on check-off rows across BOTH members when a combo is demoted to a plain food.
-// Phases 1-2 were burned by that hook. The backfill touches 46 foods, and it is
-// safe ONLY because it writes gramsPerServing and never isCombo - which is an
-// incidental property of the code, not a guarantee. So it gets a real
-// regression test: seed an active override, run the backfill, demand it survives.
+// `Foods`' afterChange hook clears comboOverride on both members' check-off rows
+// when a combo is made a plain food. The backfill is safe only because it writes
+// gramsPerServing and never isCombo, which nothing enforces, so the last test
+// seeds an active override for each member and checks that both survive a run.
 
 let payload: Payload
 let alex: User
@@ -125,14 +123,12 @@ describe('backfillGrams (v2 phase 4, D2-D4)', () => {
   })
 
   it('leaves the fluid-ounce milk NULL and reports it, rather than guessing', async () => {
-    await backfillGrams(payload)
+    const report = await backfillGrams(payload)
 
     const stored = await payload.findByID({ collection: 'foods', id: milk.id, depth: 0 })
     // 8 x 28.3495 = 226.8, but 8 FLUID oz of milk is ~240 g. Writing 226.8 would
     // be wrong by ~6% on every milk entry, forever, and invisible.
     expect(stored.gramsPerServing == null).toBe(true)
-
-    const report = await backfillGrams(payload)
     expect(report.ambiguous.map((f) => f.name)).toContain('BF Chocolate milk, fairlife, (8oz)')
   })
 
@@ -169,8 +165,6 @@ describe('backfillGrams (v2 phase 4, D2-D4)', () => {
     expect(second.failed).toHaveLength(0)
   })
 
-  // THE REGRESSION TEST. Phases 1-2 shipped a bug where a Foods write cleared
-  // combo overrides across both members. The backfill writes 46 foods at once.
   it("does NOT wipe either member's combo override", async () => {
     await backfillGrams(payload)
 
@@ -180,7 +174,6 @@ describe('backfillGrams (v2 phase 4, D2-D4)', () => {
     expect(alexAfter.comboOverride).toHaveLength(1)
     expect(alexAfter.comboOverride![0]!.qty).toBe(3)
 
-    // Sam's row is the one the actor-based bug stole in phase 2. Assert it too.
     expect(samAfter.comboOverride).toHaveLength(1)
     expect(samAfter.comboOverride![0]!.qty).toBe(5)
   })

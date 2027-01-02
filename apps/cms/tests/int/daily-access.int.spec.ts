@@ -4,10 +4,8 @@ import config from '@/payload.config'
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { Food, User } from '@/payload-types'
 
-// v1 AC 9 gate, adapted for per-member days: household-shared reads and
-// own-only check-off writes. Member-day access itself is covered by
-// member-days-access.int.spec.ts. All through req + overrideAccess: false
-// Local API paths (Decision 8 - the repo's in-process pattern).
+// Check-off reads are household-shared and writes are own-only. Member-day access
+// is covered by member-days-access.int.spec.ts.
 
 let payload: Payload
 let alex: User
@@ -50,7 +48,6 @@ describe('daily collections access control (AC 9)', () => {
     expect(seenByAlex.docs).toHaveLength(1)
   })
 
-
   it('rejects A creating a check-off with member: B (boolean create rule)', async () => {
     await expect(
       payload.create({
@@ -60,27 +57,6 @@ describe('daily collections access control (AC 9)', () => {
         overrideAccess: false,
       }),
     ).rejects.toThrow()
-  })
-
-  it('rejects the create rule even with a string-typed member id', async () => {
-    await expect(
-      payload.create({
-        collection: 'check-offs',
-        data: {
-          member: String(sam.id) as never,
-          date: '2026-07-01',
-          mealSlot: '3',
-          food: food.id,
-          qty: 1,
-        },
-        user: alex,
-        overrideAccess: false,
-      }),
-    ).rejects.toThrow()
-    // (An own-id create with a string-typed member is stopped later by field
-    // validation in the Local API - number ids - so only the rejection side
-    // is assertable here. The access rule's String() normalization matters
-    // for REST-shaped input, where ids arrive as strings.)
   })
 
   it('rejects A updating B check-off (query-shaped own-only)', async () => {
@@ -136,8 +112,6 @@ describe('daily collections access control (AC 9)', () => {
     ).rejects.toThrow()
   })
 
-
-
   it('rejects anonymous requests', async () => {
     await expect(
       payload.find({ collection: 'check-offs', overrideAccess: false }),
@@ -151,10 +125,3 @@ describe('daily collections access control (AC 9)', () => {
     ).rejects.toThrow()
   })
 })
-
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}

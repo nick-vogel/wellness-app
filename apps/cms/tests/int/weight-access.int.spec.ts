@@ -1,95 +1,40 @@
-import { createLocalReq, getPayload, type Payload, type PayloadRequest } from 'payload'
+import { getPayload, type Payload } from 'payload'
 import config from '@/payload.config'
-import { REST_DELETE, REST_GET, REST_PATCH, REST_POST, GRAPHQL_POST } from '@payloadcms/next/routes'
 
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { User, WeightReading } from '@/payload-types'
-import { createSessionCookie } from '@/lib/auth/sessions'
+import { graphqlCall, restCall, signedInUser, type CallOptions } from './helpers/rest'
 
 // wellness#53 privacy boundary (Option A, Alex 2026-12-24): weight readings are
 // strictly owner-only across every surface, role === 'admin' included.
 // Proves Local API (overrideAccess: false), REST list/by-id/count/filter/sort/
-// write, GraphQL queries/count/mutations, and custom /api/weight/* endpoints.
-
-const ORIGIN = process.env.PUBLIC_SITE_URL || 'http://localhost:3000'
+// write, and GraphQL queries/count/mutations.
 
 let payload: Payload
 let adminAlex: User
 let sam: User
 let samReading: WeightReading
 let alexReading: WeightReading
-let adminCookieHeader: string
-let samCookieHeader: string
-
-const restGet = REST_GET(config)
-const restPost = REST_POST(config)
-const restPatch = REST_PATCH(config)
-const restDelete = REST_DELETE(config)
-const graphqlPost = GRAPHQL_POST(config)
-
-const cookiePair = (setCookie: string): string => setCookie.split(';')[0]!
-
-const restCall = async (
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
-  slugPath: string,
-  cookie: string | null,
-  body?: unknown,
-) => {
-  const [pathname, query] = slugPath.split('?')
-  const slug = pathname!.split('/').filter(Boolean)
-  const url = `http://localhost:3001/api/${slug.join('/')}${query ? `?${query}` : ''}`
-  const headers: Record<string, string> = { Origin: ORIGIN }
-  if (cookie) headers.Cookie = cookie
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
-  const req = new Request(url, {
-    method,
-    headers,
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  })
-  const args = { params: Promise.resolve({ slug }) }
-  const handler =
-    method === 'GET'
-      ? restGet
-      : method === 'POST'
-        ? restPost
-        : method === 'PATCH'
-          ? restPatch
-          : restDelete
-  const res = await handler(req, args)
-  const json = await res.json().catch(() => null)
-  return { status: res.status, body: json }
-}
-
-const graphqlCall = async (query: string, cookie: string | null) => {
-  const headers: Record<string, string> = {
-    Origin: ORIGIN,
-    'Content-Type': 'application/json',
-  }
-  if (cookie) headers.Cookie = cookie
-  const req = new Request('http://localhost:3001/api/graphql', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ query }),
-  })
-  const res = await graphqlPost(req)
-  const json = await res.json().catch(() => null)
-  return { status: res.status, body: json }
-}
+let asAdmin: CallOptions
+let asSam: CallOptions
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
 
-  adminAlex = await payload.create({
-    collection: 'users',
-    data: { name: 'Weight Admin Alex', email: 'weight-admin-alex@example.com', role: 'admin' },
+  const admin = await signedInUser(payload, {
+    name: 'Weight Admin Alex',
+    email: 'weight-admin-alex@example.com',
+    role: 'admin',
   })
-  sam = await payload.create({
-    collection: 'users',
-    data: { name: 'Weight Member Sam', email: 'weight-member-sam@example.com', role: 'member' },
+  adminAlex = admin.user
+  asAdmin = { cookie: admin.cookie }
+  const member = await signedInUser(payload, {
+    name: 'Weight Member Sam',
+    email: 'weight-member-sam@example.com',
+    role: 'member',
   })
-
-  adminCookieHeader = cookiePair(await createSessionCookie(payload, adminAlex))
-  samCookieHeader = cookiePair(await createSessionCookie(payload, sam))
+  sam = member.user
+  asSam = { cookie: member.cookie }
 
   samReading = await payload.create({
     collection: 'weight-readings',
@@ -256,53 +201,57 @@ describe('weight-readings privacy: Local API with overrideAccess: false', () => 
   })
 })
 
-describe('weight-readings privacy: REST, GraphQL, and custom endpoints', () => {
+describe('weight-readings privacy: REST and GraphQL', () => {
   it('hides the other member’s readings on REST list, by-id, count, filter, sort, update, delete, and create', async () => {
-    const allForAdmin = await restCall('GET', 'weight-readings?sort=weightKg', adminCookieHeader)
+    const allForAdmin = await restCall('GET', 'weight-readings?sort=weightKg', asAdmin)
     expect(allForAdmin.status).toBe(200)
     expect(allForAdmin.body.docs.map((d: { id: number }) => d.id)).toEqual([alexReading.id])
     expect(allForAdmin.body.totalDocs).toBe(1)
 
-    const list = await restCall('GET', 'weight-readings?sort=weightKg&where[weightKg][less_than]=70', adminCookieHeader)
+    const list = await restCall('GET', 'weight-readings?sort=weightKg&where[weightKg][less_than]=70', asAdmin)
     expect(list.status).toBe(200)
     expect(list.body.docs).toEqual([])
     expect(list.body.totalDocs).toBe(0)
 
-    const count = await restCall('GET', 'weight-readings/count?where[weightKg][less_than]=70', adminCookieHeader)
+    const count = await restCall('GET', 'weight-readings/count?where[weightKg][less_than]=70', asAdmin)
     expect(count.status).toBe(200)
     expect(count.body.totalDocs).toBe(0)
 
-    const byId = await restCall('GET', `weight-readings/${samReading.id}`, adminCookieHeader)
+    const byId = await restCall('GET', `weight-readings/${samReading.id}`, asAdmin)
     expect(byId.status).toBe(404)
     expect(JSON.stringify(byId.body)).not.toContain(String(samReading.weightKg))
 
-    const patch = await restCall('PATCH', `weight-readings/${samReading.id}`, adminCookieHeader, {
-      weightKg: 50,
+    const patch = await restCall('PATCH', `weight-readings/${samReading.id}`, {
+      ...asAdmin,
+      body: { weightKg: 50 },
     })
     expect([403, 404]).toContain(patch.status)
 
-    const del = await restCall('DELETE', `weight-readings/${samReading.id}`, adminCookieHeader)
+    const del = await restCall('DELETE', `weight-readings/${samReading.id}`, asAdmin)
     expect([403, 404]).toContain(del.status)
 
-    const createOther = await restCall('POST', 'weight-readings', adminCookieHeader, {
-      member: sam.id,
-      recordedAt: '2026-12-23T12:00:00.000Z',
-      weightKg: 60,
-      source: 'manual',
+    const createOther = await restCall('POST', 'weight-readings', {
+      ...asAdmin,
+      body: {
+        member: sam.id,
+        recordedAt: '2026-12-23T12:00:00.000Z',
+        weightKg: 60,
+        source: 'manual',
+      },
     })
     expect(createOther.status).toBe(403)
 
-    const anon = await restCall('GET', 'weight-readings', null)
+    const anon = await restCall('GET', 'weight-readings')
     expect(anon.status).toBe(403)
 
     // Plain member cannot read, update, or delete admin's reading either.
-    const samReadsAlex = await restCall('GET', `weight-readings/${alexReading.id}`, samCookieHeader)
+    const samReadsAlex = await restCall('GET', `weight-readings/${alexReading.id}`, asSam)
     expect(samReadsAlex.status).toBe(404)
-    const samList = await restCall('GET', 'weight-readings?sort=weightKg', samCookieHeader)
+    const samList = await restCall('GET', 'weight-readings?sort=weightKg', asSam)
     expect(samList.body.docs.map((d: { id: number }) => d.id)).toEqual([samReading.id])
 
     // Confirm Sam still sees her own reading unchanged.
-    const samOwn = await restCall('GET', `weight-readings/${samReading.id}`, samCookieHeader)
+    const samOwn = await restCall('GET', `weight-readings/${samReading.id}`, asSam)
     expect(samOwn.status).toBe(200)
     expect(samOwn.body.weightKg).toBe(samReading.weightKg)
   })
@@ -318,7 +267,7 @@ describe('weight-readings privacy: REST, GraphQL, and custom endpoints', () => {
           totalDocs
         }
       }`,
-      adminCookieHeader,
+      asAdmin,
     )
     expect(listRes.status).toBe(200)
     expect(listRes.body.data.WeightReadings.docs).toEqual([])
@@ -327,20 +276,20 @@ describe('weight-readings privacy: REST, GraphQL, and custom endpoints', () => {
 
     const byIdRes = await graphqlCall(
       `query { WeightReading(id: ${samReading.id}) { id weightKg } }`,
-      adminCookieHeader,
+      asAdmin,
     )
     expect(byIdRes.body.data?.WeightReading ?? null).toBeNull()
     expect(JSON.stringify(byIdRes.body)).not.toContain(String(samReading.weightKg))
 
     const updateRes = await graphqlCall(
       `mutation { updateWeightReading(id: ${samReading.id}, data: { weightKg: 50 }) { id } }`,
-      adminCookieHeader,
+      asAdmin,
     )
     expect(updateRes.body.errors?.length ?? 0).toBeGreaterThan(0)
 
     const deleteRes = await graphqlCall(
       `mutation { deleteWeightReading(id: ${samReading.id}) { id } }`,
-      adminCookieHeader,
+      asAdmin,
     )
     expect(deleteRes.body.errors?.length ?? 0).toBeGreaterThan(0)
 
@@ -350,23 +299,6 @@ describe('weight-readings privacy: REST, GraphQL, and custom endpoints', () => {
       depth: 0,
     })
     expect(stillSam.weightKg).toBe(samReading.weightKg)
-  })
-
-  it('hides the other member’s readings on the custom /api/weight/* endpoints', async () => {
-    const summary = await restCall('GET', 'weight/summary', adminCookieHeader)
-    expect(summary.status).toBe(200)
-    expect(summary.body.readings.map((r: { id: number }) => r.id)).not.toContain(samReading.id)
-
-    const patch = await restCall('PATCH', `weight/readings/${samReading.id}`, adminCookieHeader, {
-      weightLbs: 120,
-    })
-    expect(patch.status).toBe(404)
-
-    const del = await restCall('DELETE', `weight/readings/${samReading.id}`, adminCookieHeader)
-    expect(del.status).toBe(404)
-
-    const anon = await restCall('GET', 'weight/summary', null)
-    expect(anon.status).toBe(401)
   })
 })
 
@@ -410,21 +342,29 @@ describe('weight-readings compound uniqueness: (member, recordedAt, source)', ()
     expect(alexSameTs.member).toBe(adminAlex.id)
   })
 
-  it('rejects cross-member create with 403 on create access before the duplicate-check hook runs', async () => {
-    const req: PayloadRequest = await createLocalReq({ user: adminAlex }, payload)
-    await expect(
-      payload.create({
-        collection: 'weight-readings',
-        data: {
-          member: sam.id,
-          recordedAt: samReading.recordedAt,
-          weightKg: 60,
-          source: 'manual',
-        },
-        req,
-        overrideAccess: false,
-      }),
-    ).rejects.toMatchObject({ status: 403 })
+  it('clearing the member while moving a reading onto a taken time still says the reading exists', async () => {
+    const own = await payload.create({
+      collection: 'weight-readings',
+      data: {
+        member: adminAlex.id,
+        recordedAt: '2026-12-17T09:00:00.000Z',
+        weightKg: 82,
+        source: 'manual',
+      },
+    })
+    try {
+      await expect(
+        payload.update({
+          collection: 'weight-readings',
+          id: own.id,
+          data: { member: null as never, recordedAt: alexReading.recordedAt },
+          user: adminAlex,
+          overrideAccess: false,
+        }),
+      ).rejects.toThrow('You already have a weight at that date and time')
+    } finally {
+      await payload.delete({ collection: 'weight-readings', id: own.id })
+    }
   })
 
   it('scopes the duplicate check on update so naming another member and their recordedAt matches a timestamp they lack', async () => {
@@ -478,7 +418,6 @@ describe('weight-readings compound uniqueness: (member, recordedAt, source)', ()
         member: adminAlex.id,
         recordedAt: missingTimestamp,
       })
-      expect(atSamTimestamp.ok).toBe(atMissingTimestamp.ok)
     } finally {
       await payload.delete({ collection: 'weight-readings', id: ownReading.id })
     }

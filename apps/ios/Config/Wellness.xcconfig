@@ -11,6 +11,11 @@
 // site's server to DEVELOPMENT_TEAM.WELLNESS_BUNDLE_ID.
 //
 // Write the domain without a scheme: "//" starts a comment in this file.
+//
+// Keep your values out of git: put the same three lines in
+// Wellness.local.xcconfig beside this file, which git ignores. It is read last,
+// so it wins. A build without it uses the placeholders, and can't be signed.
 DEVELOPMENT_TEAM = YOURTEAMID
 WELLNESS_BUNDLE_ID = com.example.wellness
 WELLNESS_DOMAIN = wellness.example.com
+#include? "Wellness.local.xcconfig"

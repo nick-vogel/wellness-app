@@ -34,6 +34,7 @@ struct RootView: View {
         }
         .onChange(of: web.page) { _, page in
             health.offerIfNeeded(on: page)
+            Task { await health.learnAccount() }
         }
         // The site has no dark look, so the status bar must stay dark on light.
         .preferredColorScheme(.light)

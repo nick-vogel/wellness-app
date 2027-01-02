@@ -1,7 +1,7 @@
 // The pieces of `node scripts/with-env.mjs <app> <profile> [args]`, separated
 // from the spawn so they can be tested without decrypting anything
-// (eng-pipeline#55). whole-christianity's `scripts/lib/with-env.mjs` is its twin,
-// and Riverbed's is the original, so a fix belongs in all three.
+// (eng-pipeline#55). Riverbed's `scripts/lib/with-env.mjs` is the original, so a
+// fix belongs in every copy.
 //
 // WHERE THE VALUES COME FROM. This repo's encrypted env files live in the private
 // secrets repo, cloned at `~/.config/sops/envs` (`SOPS_ENV_DIR` overrides it), in
@@ -32,7 +32,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { gateArgv } from './gate-launch.mjs'
-import { APPS, PER_LANE_NAMES } from './local-env.mjs'
+import { PER_LANE_NAMES } from './local-env.mjs'
 import { shellQuote } from './shell-quote.mjs'
 
 const PACKAGE_NAME = /^[a-z0-9][a-z0-9._-]*$/
@@ -99,24 +99,15 @@ const WITH_TSX = ['cross-env', 'NODE_OPTIONS=--no-deprecation --import=tsx/esm']
  * and falls back to 3001 when it is unset or empty, as `${CMS_PORT:-3001}` did.
  *
  * `build` and `start` are reached by `pnpm build:local` and `pnpm start:local`.
- * The bare `pnpm build` and `pnpm start` stay unwrapped: CI and the Docker image
- * run them with the build-time values and the Dokploy env, and no image ships the
- * wrapper. `migrate:create` writes a migration from the schema, which loads the
- * config and needs the local values; the open-ended `pnpm payload` stays bare,
- * because CI runs `pnpm payload migrate` with its own job env. These stay bare as
- * well, because they need no local value: `test:unit`; `test:int` and its
- * `pretest:int` reset, which take their database and secret from `test.env`
- * (`vitest.setup.ts` loads it with `override`) and run in CI as they are;
- * `lint` and `typecheck`. The `payload run`
- * operator scripts (`enroll`, the seeds, `backfill:grams`, the verifies) stay
- * bare too, because Alex runs some of them against prod with a prod
- * `DATABASE_URL` in the shell, which the SOPS file would replace with the local
- * one. They move to the wrapper in wellness#45.
+ * `local-env.test.mjs` lists the scripts that stay bare, and says why. The
+ * operator scripts are among them because some run against prod with a prod
+ * `DATABASE_URL` in the shell, which the SOPS file would replace with the local one.
  */
 export const PROFILES = Object.freeze({
   cms: Object.freeze({
     dev: ({ env, args }) => [...NO_DEPRECATION, 'next', 'dev', '-p', env.CMS_PORT || '3001', ...args],
     'test:e2e': ({ args }) => [...WITH_TSX, 'playwright', 'test', '--config=playwright.config.ts', ...args],
+    'test:e2e:full': ({ args }) => [...WITH_TSX, 'node', 'scripts/e2e-parts.mjs', ...args],
     build: ({ args }) => ['cross-env', 'NODE_OPTIONS=--no-deprecation --max-old-space-size=8000', 'next', 'build', ...args],
     start: ({ args }) => [...NO_DEPRECATION, 'next', 'start', ...args],
     'generate:importmap': ({ args }) => [...NO_DEPRECATION, 'payload', 'generate:importmap', ...args],
@@ -126,11 +117,8 @@ export const PROFILES = Object.freeze({
   }),
 })
 
-/** The argument list a profile runs. Throws on an unknown app, an unknown profile, or a gate that is not one. */
+/** The argument list a profile runs. Throws on an unknown profile, or a gate that is not one. `appDir` has refused an unknown app. */
 export function profileArgv({ app, appRoot, execPath, profile, args, env = {} }) {
-  if (!Object.hasOwn(APPS, app)) {
-    throw new Error(`${JSON.stringify(app)} is not an app. Use one of: ${Object.keys(APPS).join(', ')}.`)
-  }
   const profiles = PROFILES[app]
   if (!Object.hasOwn(profiles, profile)) {
     throw new Error(

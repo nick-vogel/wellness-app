@@ -12,8 +12,6 @@
 # Dockerfile.dockerignore overrides the root .dockerignore so .output is
 # not stripped.
 
-# syntax=docker/dockerfile:1.7
-
 # Same Node floor as the cms image: Payload 3.97.0 requires ^22.23.5,
 # and 22.24.0 is the December 2026 security release.
 FROM node:22.24.0-alpine

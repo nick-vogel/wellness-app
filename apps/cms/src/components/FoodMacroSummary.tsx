@@ -1,36 +1,14 @@
 'use client'
 
 import { useAllFormFields } from '@payloadcms/ui'
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useMemo } from 'react'
 
-import {
-  comboPerUnit,
-  netCarbs,
-  plainPerUnit,
-  roundForDisplay,
-  type FoodLike,
-  type MacroSet,
-} from '@/lib/macros'
-import {
-  emptyResource,
-  settled,
-  viewOf,
-  type KeyedResource,
-} from '@/lib/keyedResource'
-
-// One identity for "no component foods in hand", so the memo below is not
-// invalidated by a fresh empty Map on every render.
-const NO_COMPONENT_FOODS: Map<string, FoodLike> = new Map()
+import { netCarbs, plainPerUnit, roundForDisplay, type FoodLike, type MacroSet } from '@/lib/macros'
+import { templateTotals } from '@/lib/templateTotals'
+import { relationshipId } from './relationshipId'
+import { usePerUnitMacros } from './useMealMacros'
 
 const num = (value: unknown): number => (typeof value === 'number' ? value : 0)
-
-const relationshipId = (value: unknown): string | undefined => {
-  if (value == null) return undefined
-  if (typeof value === 'object' && 'id' in value) {
-    return String((value as { id: string | number }).id)
-  }
-  return String(value)
-}
 
 // Live per-unit macro summary (Decisions 1-2): computed in the browser from
 // the CURRENT form state via the same pure module the API uses, so editors
@@ -54,58 +32,31 @@ export const FoodMacroSummary: React.FC = () => {
   )
 
   const componentRows = useMemo(() => {
-    const rows: { food: string; qty: number }[] = []
+    const rows: { foodId: string; qty: number }[] = []
     for (const [path, state] of Object.entries(fields ?? {})) {
       const match = path.match(/^components\.(\d+)\.food$/)
       if (!match) continue
-      const food = relationshipId(state?.value)
-      if (!food) continue
-      rows.push({ food, qty: num(fields?.[`components.${match[1]}.qty`]?.value) })
+      const foodId = relationshipId(state?.value)
+      if (!foodId) continue
+      rows.push({ foodId, qty: num(fields?.[`components.${match[1]}.qty`]?.value) })
     }
     return rows
   }, [fields])
 
-  const idsKey = useMemo(
-    () => [...new Set(componentRows.map((r) => r.food))].sort().join(','),
-    [componentRows],
-  )
-
   // A plain food asks for nothing, which reads as answered-with-nothing. Only a
   // combo has components to resolve.
-  const requestedKey = isCombo ? idsKey : ''
+  const { perUnitById, loading, failed } = usePerUnitMacros(
+    isCombo ? componentRows.map((row) => row.foodId) : [],
+  )
 
-  const [resource, setResource] = useState<KeyedResource<Map<string, FoodLike>>>(emptyResource)
-
-  useEffect(() => {
-    if (!requestedKey) return
-    let cancelled = false
-    fetch(`/api/foods?depth=0&limit=200&where[id][in]=${requestedKey}`, { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json: { docs?: (FoodLike & { id: string | number })[] } | null) => {
-        if (!cancelled && json?.docs) {
-          setResource(settled(requestedKey, new Map(json.docs.map((doc) => [String(doc.id), doc]))))
-        }
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [requestedKey])
-
-  // An answer for the OUTGOING component set is not an answer for this one, so
-  // the gate below holds rather than pricing a row against a stale food.
-  const componentFoods = viewOf(resource, requestedKey).data ?? NO_COMPONENT_FOODS
-
-  const loading = isCombo && componentRows.some((row) => !componentFoods.has(row.food))
-
-  const perUnit: MacroSet = useMemo(() => {
-    if (!isCombo) return plainPerUnit({ isCombo: false, macros: plainMacros })
-    const resolved = componentRows.flatMap((row) => {
-      const food = componentFoods.get(row.food)
-      return food && !food.isCombo ? [{ food, qty: row.qty }] : []
-    })
-    return comboPerUnit({ isCombo: true }, resolved)
-  }, [isCombo, plainMacros, componentRows, componentFoods])
+  // A component that is itself a combo is left out, as the server leaves it out:
+  // the save hook refuses it, so it is never part of a combo's figures.
+  const perUnit: MacroSet = isCombo
+    ? templateTotals(
+        componentRows.filter((row) => !perUnitById.get(row.foodId)?.isCombo),
+        perUnitById,
+      )
+    : plainPerUnit({ isCombo: false, macros: plainMacros })
 
   const entries: [string, number][] = [
     ['Calories', perUnit.calories],
@@ -113,15 +64,20 @@ export const FoodMacroSummary: React.FC = () => {
     ['Carbs', perUnit.carbs],
     ['Fat', perUnit.fat],
     ['Fiber', perUnit.fiber],
+    // Floored on the combo's total, which is one food to whoever eats it.
     ['Net carbs', netCarbs(perUnit)],
   ]
 
   return (
-    <div className="field-type" style={{ marginBottom: 'var(--base)' }}>
+    <div className="field-type" style={{ marginBottom: 'var(--base)' }} data-testid="food-macros">
       <div style={{ fontWeight: 600, marginBottom: '0.5rem' }}>
         Per-unit macros{isCombo ? ' (computed from components)' : ''}
       </div>
-      {loading ? (
+      {failed ? (
+        <div data-testid="food-macros-error">
+          Could not load the components. Reload the page to try again.
+        </div>
+      ) : loading ? (
         <div>Computing from components...</div>
       ) : (
         <div style={{ display: 'flex', gap: '1.25rem', flexWrap: 'wrap' }}>

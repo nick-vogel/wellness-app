@@ -2,17 +2,13 @@ import Testing
 @testable import WellnessSync
 
 // The token shape from docs/specs/health-sync-api.md, "The sync token":
-// `wsync_` and 43 base64url characters. A paste that fails it is caught on the
-// phone, before a sync can be refused for it.
+// `wsync_` and 43 base64url characters. A reply that fails it is never saved as a
+// token.
 struct SyncTokenTests {
     private static let body = String(repeating: "aZ09_-", count: 7) + "x"
 
     @Test func aWellFormedTokenIsAccepted() {
         #expect(SyncToken.parse("wsync_\(Self.body)") == "wsync_\(Self.body)")
-    }
-
-    @Test func aPastedTrailingNewlineIsTrimmed() {
-        #expect(SyncToken.parse(" wsync_\(Self.body)\n") == "wsync_\(Self.body)")
     }
 
     @Test func theWrongPrefixIsRefused() {

@@ -1,46 +1,32 @@
-// One-time seed: creates the household's member accounts, with no passkeys,
-// from members.json (seed-data.ts says which file). Run via
-// `pnpm --filter @wellness/cms seed:users`. Idempotent: an existing account
-// gets only a changed name or role (memberChanges), never its passkeys,
-// sessions or targets. Top-level await, so `payload run` waits for the async
+// Creates the household's member accounts, with no passkeys, from members.json
+// (seed-data.ts says which folder). Run via `pnpm --filter @wellness/cms
+// seed:users`. A rerun adds new members and changes no account that exists;
+// SEED_OVERWRITE=1 puts names and roles back to the file's, and never touches
+// passkeys or sessions. Top-level await, so `payload run` waits for the async
 // work.
 import { getPayload } from 'payload'
 import config from '@payload-config'
 
-import { describeSeedDataDir, loadMembers, memberChanges, resolveSeedDataDir } from './seed-data'
+import { importMembers } from './import-members'
+import {
+  describeSeedDataDir,
+  loadMembers,
+  OVERWRITE_NOTICE,
+  resolveSeedDataDir,
+  seedOverwrites,
+  seedSource,
+} from './seed-data'
+import { oneSeedAtATime, startSeedRun } from './seed-run'
 
 const dataDir = resolveSeedDataDir()
 const { members, file } = loadMembers(dataDir)
+const overwrite = seedOverwrites()
 console.log(`seed data: ${describeSeedDataDir(dataDir)}, members from ${file}`)
+if (overwrite) console.log(OVERWRITE_NOTICE)
 
 const payload = await getPayload({ config })
-
-for (const member of members) {
-  const existing = await payload.find({
-    collection: 'users',
-    where: { email: { equals: member.email } },
-    limit: 1,
-  })
-  if (existing.docs.length > 0) {
-    const current = existing.docs[0]
-    const changes = memberChanges(current, member)
-    if (Object.keys(changes).length > 0) {
-      await payload.update({ collection: 'users', id: current.id, data: changes })
-      console.log(`updated ${Object.keys(changes).join(', ')}: ${member.email} (id ${current.id})`)
-    } else {
-      console.log(`already exists: ${member.email} (id ${current.id})`)
-    }
-    continue
-  }
-  // System-level create on purpose: the collection's create access is
-  // closed to everyone (invite-only); seeding is the only account source.
-  const created = await payload.create({
-    collection: 'users',
-    data: { name: member.name, email: member.email, ...(member.role ? { role: member.role } : {}) },
-  })
-  console.log(`created: ${created.email} (id ${created.id})`)
-}
-
-const all = await payload.find({ collection: 'users', limit: 10 })
-console.log(`total users: ${all.totalDocs}`)
+const summary = await oneSeedAtATime(payload, async () =>
+  importMembers(await startSeedRun(payload, seedSource(dataDir), overwrite), members),
+)
+summary.forEach((line) => console.log(line))
 process.exit(0)

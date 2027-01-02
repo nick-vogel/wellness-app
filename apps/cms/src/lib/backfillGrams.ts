@@ -37,8 +37,8 @@ export const backfillGrams = async (payload: Payload): Promise<BackfillReport> =
 
   for (const food of foods.docs) {
     // A combo's macros come from its components; it has no serving weight. And
-    // keeping combos out of this loop is half of why the write can never fire
-    // Foods' afterChange combo-override wipe.
+    // keeping combos out of this loop is half of why the write can never clear
+    // a combo row's override (Foods' afterChange).
     if (food.isCombo) {
       report.combos.push(food.name)
       continue
@@ -65,9 +65,9 @@ export const backfillGrams = async (payload: Payload): Promise<BackfillReport> =
       await payload.update({
         collection: 'foods',
         id: food.id,
-        // ONLY this field. `isCombo` is deliberately absent: Foods' afterChange
-        // clears comboOverride across BOTH members when a combo is demoted to a
-        // plain food, and a write that never changes isCombo cannot trip it.
+        // ONLY this field. `isCombo` is deliberately absent: making a combo
+        // plain clears the comboOverride on BOTH members' rows, and a write
+        // that never changes isCombo leaves every combo's rows alone.
         data: { gramsPerServing: parsed.grams },
       })
       report.set.push({ name: food.name, grams: parsed.grams })

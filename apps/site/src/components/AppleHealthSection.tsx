@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 
 import { ErrorLine } from '@/components/ErrorLine'
 import { api } from '@/lib/api'
@@ -8,7 +8,7 @@ import { isIosApp, onHealthSynced, tellIosApp } from '@/lib/iosApp'
 // Formatted after mount, in the browser's own zone: the server renders in the
 // container's zone, so formatting during SSR would show the wrong clock time
 // and fail hydration.
-function LocalTime({ iso, withTime }: { iso: string; withTime: boolean }) {
+export function LocalTime({ iso, withTime }: { iso: string; withTime: boolean }) {
   const [label, setLabel] = useState('')
   useEffect(() => {
     const at = new Date(iso)
@@ -44,11 +44,8 @@ export function AppleHealthSection({
 
   useEffect(() => setInApp(isIosApp()), [])
 
-  const changed = useRef(onChanged)
-  useEffect(() => {
-    changed.current = onChanged
-  }, [onChanged])
-  useEffect(() => onHealthSynced(() => changed.current()), [])
+  const changed = useEffectEvent(onChanged)
+  useEffect(() => onHealthSynced(() => changed()), [])
 
   const disconnect = async () => {
     setBusy(true)

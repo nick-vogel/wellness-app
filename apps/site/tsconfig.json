@@ -12,9 +12,12 @@
       "@wellness/scan-record": ["../cms/src/lib/scanRecord.ts"],
       "@wellness/row-label": ["../cms/src/lib/rowLabel.ts"],
       "@wellness/calorie-band": ["../cms/src/lib/calorieBand.ts"],
+      "@wellness/calorie-suggestion": ["../cms/src/lib/calorieSuggestion.ts"],
       "@wellness/quick-entry": ["../cms/src/lib/quickEntry.ts"],
+      "@wellness/day": ["../cms/src/lib/day.ts"],
       "@wellness/weight": ["../cms/src/lib/weight.ts"],
-      "@wellness/apple-app": ["../cms/src/lib/appleApp.ts"]
+      "@wellness/apple-app": ["../cms/src/lib/appleApp.ts"],
+      "@wellness/privacy-household": ["../cms/src/lib/privacyHousehold.ts"]
     },
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["vite/client"],
@@ -23,6 +26,8 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": "node_modules/.cache/tsconfig.tsbuildinfo",
 
     "skipLibCheck": true,
     "strict": true,

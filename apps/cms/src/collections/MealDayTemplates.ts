@@ -1,11 +1,7 @@
 import { APIError, type CollectionConfig } from 'payload'
 
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
+import { idOf } from '../lib/idOf'
+import { MEAL_SLOT_OPTIONS } from '../lib/mealSlots'
 
 export const MealDayTemplates: CollectionConfig = {
   slug: 'meal-day-templates',
@@ -26,15 +22,15 @@ export const MealDayTemplates: CollectionConfig = {
   hooks: {
     beforeValidate: [
       // Compound uniqueness on (member, dinner, withGate): Payload has no
-      // multi-column unique, so query for a conflicting doc. Partial update
-      // data may omit any key field - fall back to the stored doc.
+      // multi-column unique, so query for a conflicting doc. Payload 3.97.0
+      // has already filled the fields an update left out from the stored doc.
       async ({ data, originalDoc, req }) => {
         if (!data) return data
 
-        const member = idOf(data.member) ?? idOf(originalDoc?.member)
-        const dinner = idOf(data.dinner) ?? idOf(originalDoc?.dinner)
-        const withGate = data.withGate ?? originalDoc?.withGate ?? false
-        if (member === undefined || dinner === undefined) return data
+        const member = idOf(data.member)
+        const dinner = idOf(data.dinner)
+        const withGate = data.withGate ?? false
+        if (member == null || dinner == null) return data
 
         const existing = await req.payload.find({
           collection: 'meal-day-templates',
@@ -63,10 +59,10 @@ export const MealDayTemplates: CollectionConfig = {
       // Filled title so admin.useAsTitle reads like "Alex - Tacos - with
       // oatmeal". Recomputed on every save; a gating-food rename refreshes
       // titles lazily, which is fine for a list label.
-      async ({ data, originalDoc, req }) => {
-        const memberId = idOf(data.member) ?? idOf(originalDoc?.member)
-        const dinnerId = idOf(data.dinner) ?? idOf(originalDoc?.dinner)
-        const withGate = data.withGate ?? originalDoc?.withGate ?? false
+      async ({ data, req }) => {
+        const memberId = idOf(data.member)
+        const dinnerId = idOf(data.dinner)
+        const withGate = data.withGate ?? false
 
         const [member, dinner, gating] = await Promise.all([
           memberId
@@ -166,14 +162,7 @@ export const MealDayTemplates: CollectionConfig = {
           name: 'mealSlot',
           type: 'select',
           required: true,
-          options: [
-            { label: 'Meal 1', value: '1' },
-            { label: 'Meal 2', value: '2' },
-            { label: 'Meal 3', value: '3' },
-            { label: 'Meal 4', value: '4' },
-            { label: 'Meal 5', value: '5' },
-            { label: 'Meal 6', value: '6' },
-          ],
+          options: MEAL_SLOT_OPTIONS,
         },
         {
           name: 'food',

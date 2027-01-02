@@ -9,7 +9,7 @@ Status: accepted, 2026-12-24. Records the route the spike on #49 picked, in this
 3. **The token is not a Payload auth strategy.** Only `POST /api/health-sync/ingest` reads it. Every other route treats a request carrying only the token as signed out.
 4. **An Apple Health reading is read-only for everyone, and its owner can delete it.** A deletion is remembered, so the next sync does not bring it back.
 
-The request and response contract is in [`docs/specs/health-sync-api.md`](../specs/health-sync-api.md).
+The request and response contract is in the code: `apps/cms/src/endpoints/healthSync.ts` for the endpoints, and `apps/cms/src/lib/healthSync.ts` for the token and what a sample must hold.
 
 ## Why a native app
 

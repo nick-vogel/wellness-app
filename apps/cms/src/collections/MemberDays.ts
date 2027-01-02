@@ -1,13 +1,7 @@
 import { type CollectionConfig } from 'payload'
 
 import { isDateString } from '../lib/day'
-
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
+import { idOf } from '../lib/idOf'
 
 // The ONE stamp signal (single branch, no second flag): regeneration passes
 // { dinner, gateAnswer, generated: true }; the reset path passes

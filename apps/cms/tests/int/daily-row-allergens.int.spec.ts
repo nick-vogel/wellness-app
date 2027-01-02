@@ -1,10 +1,10 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
-import { describe, it, beforeAll, afterAll, expect } from 'vitest'
+import { describe, it, beforeAll, expect } from 'vitest'
 import type { Dinner, Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // Allergen chips on the TODAY view (2026-08-03). /daily/state carries the
 // reading per row, so the day view shows it without a second fetch.
@@ -26,20 +26,6 @@ let wheat: Food
 let mystery: Food
 let bowl: Food
 
-const endpoint = (path: string, method: string) => {
-  const found = dailyEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
-
-const call = async (path: string, method: string, user: User, body?: unknown) => {
-  const req = await createLocalReq({ user }, payload)
-  ;(req as { query?: unknown }).query = {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => body ?? {}
-  const res = await endpoint(path, method).handler(req as PayloadRequest)
-  return { status: res.status, body: (await res.json()) as { rows: StateRow[] } }
-}
-
 type StateRow = {
   id: number
   food: { id: number; name: string; allergens: Record<string, string> }
@@ -47,7 +33,7 @@ type StateRow = {
 }
 
 const rowFor = async (food: Food): Promise<StateRow> => {
-  const state = await call('/daily/state', 'get', alex)
+  const state = await callEndpoint<{ rows: StateRow[] }>('/daily/state', 'get', alex)
   const row = state.body.rows.find((r) => r.food.id === food.id)
   if (!row) throw new Error(`no row for ${food.name}`)
   return row
@@ -110,12 +96,7 @@ beforeAll(async () => {
       ],
     },
   })
-  await call('/daily/answers', 'post', alex, { dinner: dinner.id, gateAnswer: 'no' })
-})
-
-afterAll(async () => {
-  await payload.delete({ collection: 'check-offs', where: { member: { equals: alex.id } } })
-  await payload.delete({ collection: 'member-days', where: { member: { equals: alex.id } } })
+  await callEndpoint('/daily/answers', 'post', alex, { dinner: dinner.id, gateAnswer: 'no' })
 })
 
 describe('/daily/state carries allergens per row', () => {
@@ -179,7 +160,6 @@ describe('an overridden combo row describes the OVERRIDE, not the combo', () => 
     // Rice alone would be `absent`. One unaccounted component must not leave the
     // row reading free-from.
     expect(after.food.allergens.gluten).toBe('unknown')
-    expect(after.food.allergens.gluten).not.toBe('absent')
   })
 
   // THE DANGEROUS DIRECTION.

@@ -4,17 +4,14 @@ import type { SessionLog, User, WeekProgram, WorkoutDayTemplate } from '@/payloa
 
 import {
   PHONE,
-  addVirtualAuthenticator,
   api,
-  gotoHydrated,
-  issueEnrollmentLink,
+  enrollAndLand,
   myUser,
   resetOwnSessionLogs,
   shotDir,
 } from './helpers'
-import { SITE_URL } from './helpers/urls'
 
-// Phase 4 Step 4 gate, phone-width half: log a real session through the
+// At phone width: log a real session through the
 // /workouts flow at 390px against the real workout seed.
 //
 // This file runs in any position, on a fresh seed or a used database.
@@ -51,30 +48,11 @@ type PopulatedStrengthLog = Omit<
 test('log a session from a phone-width viewport', async ({ browser }, testInfo) => {
   testInfo.setTimeout(180_000)
   const context = await browser.newContext({ viewport: PHONE })
-  const page = await context.newPage()
-  await addVirtualAuthenticator(page)
+  const page = await enrollAndLand(context, 'alex@example.com')
 
-  await gotoHydrated(page, issueEnrollmentLink('alex@example.com'))
-  await page.getByRole('button', { name: 'Create passkey' }).click()
-  await page.waitForURL(`${SITE_URL}/`)
-
-  // The precondition this spec used to inherit: NO session-logs of its own.
-  //
-  // It asserts on a list it then writes to, so a second run against the same
-  // database sees today's leftovers alongside the ones it just made. What that
-  // actually breaks is narrower than it looks, and it was measured rather than
-  // assumed (see the phase 3 execution log):
-  //
-  //   - The `Last: ...` lines DO survive a rerun. `lastSessionFor` sorts
-  //     `-date,-createdAt` and takes one row, so the newest log always wins and
-  //     it is always the one this run just wrote.
-  //   - The LINK assertions do not. `/today: A Legs/i` and `/today: Walk/i`
-  //     match one element per logged session, so the second run hits a strict
-  //     mode violation with two.
-  //
-  // `resetOwnSessionLogs` clears the caller's own rows only, which is not a
-  // limitation to work around but the access rule: `session-logs` READS are
-  // household-shared while DELETE is own-row.
+  // No session-logs of its own to start with: the `/today: A Legs/i` and
+  // `/today: Walk/i` links below match one element per logged session. The
+  // delete is own-row, while `session-logs` reads are household-shared.
   await resetOwnSessionLogs(page)
 
   // Reach /workouts through the daily view's header link.
@@ -116,16 +94,11 @@ test('log a session from a phone-width viewport', async ({ browser }, testInfo) 
   // so an unscoped `sort=-createdAt&limit=1` would hand back Sam's newest log
   // the moment anything logs a session as her, and the assertions below would
   // fail on a spec that did nothing wrong.
-  // `myUser` rather than `me`: `me` returns `any`, so a lost session would
-  // surface as "Cannot read properties of null" at whatever line first touched
-  // it. `myUser` throws naming the problem.
   const { id: memberId } = await myUser(page)
   const logs = await api<{ docs: PopulatedStrengthLog[] }>(
     page,
     `/api/session-logs?depth=1&sort=-createdAt&limit=1&where[member][equals]=${memberId}`,
   )
-  // Asserted, not asserted-away. An empty result means the save did not land,
-  // and that deserves a diff rather than a TypeError three lines down.
   expect(logs.docs).toHaveLength(1)
   const log = logs.docs[0]!
   expect(log.member.email).toBe('alex@example.com')
@@ -160,6 +133,21 @@ test('log a session from a phone-width viewport', async ({ browser }, testInfo) 
   await squatCard.locator('input[inputmode="numeric"]').nth(2).fill('5')
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect(page.getByRole('status')).toContainText('Session updated.')
+  // The page rebuilds every set from its text inputs, so read back all of them.
+  const edited = await api<Pick<SessionLog, 'entries'>>(
+    page,
+    `/api/session-logs/${log.id}?depth=0`,
+  )
+  expect(
+    edited.entries?.map((entry) => entry.sets?.map(({ reps, weight }) => [reps, weight])),
+  ).toEqual([
+    [
+      [5, 185],
+      [5, 185],
+      [5, 190],
+    ],
+    [[10, 50]],
+  ])
   await page.screenshot({ path: `${SHOTS}/05-session-edited.png` })
 
   // --- Quick cardio: log a walk with distance + hh:mm:ss time. ---

@@ -1,11 +1,23 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import {
+  commitTransaction,
+  createLocalReq,
+  getPayload,
+  initTransaction,
+  killTransaction,
+  Payload,
+  type PayloadRequest,
+  type Where,
+} from 'payload'
+import { sql } from '@payloadcms/db-postgres'
 import config from '@/payload.config'
 
-import { describe, it, beforeAll, afterAll, expect } from 'vitest'
+import { describe, it, beforeAll, expect } from 'vitest'
 import type { CheckOff, Dinner, Food, User } from '@/payload-types'
+import { transactionDb } from '@/lib/lockRow'
 
-import { dailyEndpoints } from '@/endpoints/daily'
-import { todayInHousehold } from '@/lib/day'
+import { setChecked, today } from './helpers/daily'
+import { callEndpoint } from './helpers/endpoint'
+import { doneOrQueued } from './helpers/overlap'
 
 // Ephemeral per-person combo override (testing feedback 2026-07-09): a
 // comboOverride array on the member's own check-off row recomputes THAT
@@ -22,29 +34,6 @@ let craisins: Food
 let raisins: Food
 let bowl: Food
 
-const endpoint = (path: string, method: string) => {
-  const found = dailyEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
-
-const makeReq = async (
-  user: User | null,
-  opts: { body?: unknown; query?: Record<string, string> } = {},
-): Promise<PayloadRequest> => {
-  const req = await createLocalReq({ user: user ?? undefined }, payload)
-  ;(req as { query?: unknown }).query = opts.query ?? {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => opts.body ?? {}
-  return req
-}
-
-const call = async (path: string, method: string, user: User | null, body?: unknown) => {
-  const res = await endpoint(path, method).handler(await makeReq(user, { body }))
-  return { status: res.status, body: await res.json() }
-}
-
-const today = () => todayInHousehold('America/New_York')
-
 type StateRow = {
   id: number
   food: { id: number; isCombo: boolean }
@@ -54,7 +43,7 @@ type StateRow = {
 }
 
 const bowlRow = async (user: User): Promise<StateRow> => {
-  const state = await call('/daily/state', 'get', user)
+  const state = await callEndpoint('/daily/state', 'get', user)
   const row = (state.body.rows as StateRow[]).find((r) => r.food.id === bowl.id)
   if (!row) throw new Error('bowl row missing from state')
   return row
@@ -120,19 +109,8 @@ describe('ephemeral combo override', () => {
         rows: [{ mealSlot: '1', food: bowl.id, qty: 1 }],
       },
     })
-    await call('/daily/answers', 'post', alex, { dinner: dinner.id, gateAnswer: 'no' })
-    await call('/daily/answers', 'post', sam, { dinner: dinner.id, gateAnswer: 'no' })
-  })
-
-  afterAll(async () => {
-    await payload.delete({
-      collection: 'check-offs',
-      where: { member: { in: [alex.id, sam.id] } },
-    })
-    await payload.delete({
-      collection: 'member-days',
-      where: { member: { in: [alex.id, sam.id] } },
-    })
+    await callEndpoint('/daily/answers', 'post', alex, { dinner: dinner.id, gateAnswer: 'no' })
+    await callEndpoint('/daily/answers', 'post', sam, { dinner: dinner.id, gateAnswer: 'no' })
   })
 
   it('override recomputes MY row only; the combo definition is untouched', async () => {
@@ -174,7 +152,7 @@ describe('ephemeral combo override', () => {
   it('a swap clears the override with the food it belonged to', async () => {
     const mine = await bowlRow(alex)
     expect(mine.hasComboOverride).toBe(true)
-    const swap = await call('/daily/swap', 'post', alex, { rowId: mine.id, foodId: oats.id })
+    const swap = await callEndpoint('/daily/swap', 'post', alex, { rowId: mine.id, foodId: oats.id })
     expect(swap.status).toBe(200)
     const stored = await payload.findByID({
       collection: 'check-offs',
@@ -183,7 +161,7 @@ describe('ephemeral combo override', () => {
     })
     expect(stored.comboOverride ?? []).toHaveLength(0)
     // Swap back for the remaining tests.
-    await call('/daily/swap', 'post', alex, { rowId: mine.id, foodId: bowl.id })
+    await callEndpoint('/daily/swap', 'post', alex, { rowId: mine.id, foodId: bowl.id })
   })
 
   it('rejects an override on a non-combo row and a combo inside an override', async () => {
@@ -247,7 +225,9 @@ describe('ephemeral combo override', () => {
         user: alex,
         overrideAccess: false,
       }),
-    ).rejects.toThrow(/day-of combo override/)
+    ).rejects.toThrow(
+      `Cannot delete this food: referenced by a combo changed on a member's day. Days are kept as history, so this food cannot be deleted while one uses it.`,
+    )
     // Clearing the override releases the food.
     await payload.update({
       collection: 'check-offs',
@@ -258,7 +238,28 @@ describe('ephemeral combo override', () => {
     })
   })
 
-  it('flipping a combo to plain clears the overrides riding on its rows', async () => {
+  it('renaming a combo with a select that leaves out isCombo keeps the overrides', async () => {
+    const mine = await bowlRow(alex)
+    await payload.update({
+      collection: 'check-offs',
+      id: mine.id,
+      data: { comboOverride: [{ food: raisins.id, qty: 1 }] },
+      user: alex,
+      overrideAccess: false,
+    })
+    await payload.update({
+      collection: 'foods',
+      id: bowl.id,
+      data: { name: 'Override Bowl Renamed' },
+      select: { name: true },
+      user: alex,
+      overrideAccess: false,
+    })
+    const stored = await payload.findByID({ collection: 'check-offs', id: mine.id, depth: 0 })
+    expect(stored.comboOverride).toMatchObject([{ food: raisins.id, qty: 1 }])
+  })
+
+  it('flipping a combo to plain clears the overrides when the select leaves out isCombo', async () => {
     const mine = await bowlRow(alex)
     await payload.update({
       collection: 'check-offs',
@@ -271,12 +272,12 @@ describe('ephemeral combo override', () => {
       collection: 'foods',
       id: bowl.id,
       data: { isCombo: false, macros: { calories: 215, protein: 10, carbs: 48, fat: 4, fiber: 11 } },
+      select: { name: true },
       user: alex,
       overrideAccess: false,
     })
     const stored = await payload.findByID({ collection: 'check-offs', id: mine.id, depth: 0 })
     expect(stored.comboOverride ?? []).toHaveLength(0)
-    // Flip back for the regeneration test below.
     await payload.update({
       collection: 'foods',
       id: bowl.id,
@@ -289,6 +290,262 @@ describe('ephemeral combo override', () => {
       },
       user: alex,
       overrideAccess: false,
+    })
+  })
+
+  it('flipping a combo to plain clears the override on every row, however many there are', async () => {
+    const DATE = '2026-01-15'
+    const onDate: Where = { and: [{ date: { equals: DATE } }, { food: { equals: bowl.id } }] }
+    // Rows with no meal slot have no unique identity, so one day can hold them all.
+    // Straight to the database: the collection's hooks took 4 s for these rows.
+    for (let i = 0; i < 101; i++) {
+      await payload.db.create({
+        collection: 'check-offs',
+        data: {
+          member: sam.id,
+          date: DATE,
+          food: bowl.id,
+          qty: 1,
+          checked: true,
+          comboOverride: [{ id: `many-${i}`, food: raisins.id, qty: 1 }],
+        },
+      })
+    }
+    await payload.update({
+      collection: 'foods',
+      id: bowl.id,
+      data: { isCombo: false, macros: { calories: 215, protein: 10, carbs: 48, fat: 4, fiber: 11 } },
+      user: alex,
+      overrideAccess: false,
+    })
+    const rows = await payload.find({
+      collection: 'check-offs',
+      where: onDate,
+      depth: 0,
+      pagination: false,
+    })
+    expect(rows.docs).toHaveLength(101)
+    expect(rows.docs.filter((row) => (row.comboOverride ?? []).length > 0)).toHaveLength(0)
+
+    await payload.delete({ collection: 'check-offs', where: onDate })
+    await payload.update({
+      collection: 'foods',
+      id: bowl.id,
+      data: {
+        isCombo: true,
+        components: [
+          { food: oats.id, qty: 1 },
+          { food: craisins.id, qty: 0.5 },
+        ],
+      },
+      user: alex,
+      overrideAccess: false,
+    })
+  })
+
+  describe('while its combo is being made plain (wellness#132)', () => {
+    const PLAIN = {
+      isCombo: false,
+      macros: { calories: 190, protein: 10, carbs: 32, fat: 4, fiber: 6 },
+    }
+
+    const comboRow = async (name: string, comboOverride: { food: number; qty: number }[]) => {
+      const combo = await payload.create({
+        collection: 'foods',
+        data: { name, isCombo: true, components: [{ food: oats.id, qty: 1 }] },
+      })
+      const row = await payload.create({
+        collection: 'check-offs',
+        data: { member: sam.id, date: '2026-01-20', food: combo.id, qty: 1, comboOverride },
+      })
+      return { combo, row }
+    }
+
+    const samWrites = (id: number, data: Partial<CheckOff>, req?: PayloadRequest) =>
+      payload.update({
+        collection: 'check-offs',
+        id,
+        data,
+        depth: 0,
+        ...(req ? { req } : { user: sam }),
+        overrideAccess: false,
+      })
+
+    const storedOverride = async (id: number) =>
+      (await payload.findByID({ collection: 'check-offs', id, depth: 0 })).comboOverride ?? []
+
+    it('a new override waits for the change, then is refused', async () => {
+      const { combo, row } = await comboRow('Race Plain First', [])
+      const plainReq = await createLocalReq({ user: alex }, payload)
+      await initTransaction(plainReq)
+      try {
+        await payload.update({ collection: 'foods', id: combo.id, data: PLAIN, req: plainReq })
+        const write = samWrites(row.id, { comboOverride: [{ food: raisins.id, qty: 1 }] }).then(
+          () => 'saved',
+          (error: { status?: number }) => error.status,
+        )
+        expect(await doneOrQueued(payload, write)).toBe(false)
+        await commitTransaction(plainReq)
+        expect(await write).toBe(400)
+      } finally {
+        await killTransaction(plainReq)
+      }
+      expect(await storedOverride(row.id)).toHaveLength(0)
+    })
+
+    it('the change waits for a new override being saved, then clears it', async () => {
+      const { combo, row } = await comboRow('Race Override First', [])
+      const writeReq = await createLocalReq({ user: sam }, payload)
+      await initTransaction(writeReq)
+      try {
+        await samWrites(row.id, { comboOverride: [{ food: raisins.id, qty: 1 }] }, writeReq)
+        const change = payload.update({
+          collection: 'foods',
+          id: combo.id,
+          data: PLAIN,
+          user: alex,
+          overrideAccess: false,
+        })
+        expect(await doneOrQueued(payload, change)).toBe(false)
+        await commitTransaction(writeReq)
+        expect((await change).isCombo).toBe(false)
+      } finally {
+        await killTransaction(writeReq)
+      }
+      expect(await storedOverride(row.id)).toHaveLength(0)
+    })
+
+    it.each<[string, () => Partial<CheckOff>]>([
+      ['a tick', () => ({ checked: true })],
+      ['an amount change', () => ({ qty: 2 })],
+      ['the same override sent again', () => ({ comboOverride: [{ qty: 1, food: raisins.id }] })],
+    ])('%s on a row with an override saves without waiting', async (name, change) => {
+      const data = change()
+      const { combo, row } = await comboRow(`Race ${name}`, [{ food: raisins.id, qty: 1 }])
+      const plainReq = await createLocalReq({ user: alex }, payload)
+      await initTransaction(plainReq)
+      try {
+        // The adapter call skips the hook that clears rows, which leaves the
+        // change where it holds the combo and has not reached this row yet.
+        await payload.db.updateOne({
+          collection: 'foods',
+          id: combo.id,
+          data: { isCombo: false },
+          req: plainReq,
+        })
+        const write = samWrites(row.id, data)
+        expect(await doneOrQueued(payload, write)).toBe(true)
+        expect(await write).toMatchObject(data)
+      } finally {
+        await killTransaction(plainReq)
+      }
+    })
+
+    describe.each([
+      ['made plain', false],
+      ['already plain, with an override left behind,', true],
+    ])('a food %s and saved while Sam changes its row', (state, leftover) => {
+      /** Sam's write is saved but not committed when the food save starts. */
+      const saveFoodDuring = async (
+        name: string,
+        write: (id: number, req: PayloadRequest) => Promise<unknown>,
+      ) => {
+        const { combo, row } = await comboRow(`${name} ${state}`, [{ food: raisins.id, qty: 1 }])
+        if (leftover) {
+          await payload.db.updateOne({ collection: 'foods', id: combo.id, data: PLAIN })
+        }
+        const samReq = await createLocalReq({ user: sam }, payload)
+        await initTransaction(samReq)
+        let save: Promise<unknown>
+        try {
+          await write(row.id, samReq)
+          save = payload.update({
+            collection: 'foods',
+            id: combo.id,
+            data: leftover ? { unitNote: '1 bowl' } : PLAIN,
+            user: alex,
+            overrideAccess: false,
+          })
+          expect(await doneOrQueued(payload, save)).toBe(false)
+          await commitTransaction(samReq)
+        } finally {
+          await killTransaction(samReq)
+        }
+        await save
+        const { docs } = await payload.find({
+          collection: 'check-offs',
+          where: { id: { equals: row.id } },
+          depth: 0,
+        })
+        return docs
+      }
+
+      it('keeps her tick and her amount, and clears the override', async () => {
+        const rows = await saveFoodDuring('Race Tick', (id, req) =>
+          samWrites(id, { checked: true, qty: 4 }, req),
+        )
+        expect(rows).toMatchObject([{ checked: true, qty: 4, comboOverride: [] }])
+      })
+
+      it('leaves a row she removed removed', async () => {
+        const rows = await saveFoodDuring('Race Remove', (id, req) =>
+          payload.delete({ collection: 'check-offs', id, req, overrideAccess: false }),
+        )
+        expect(rows).toEqual([])
+      })
+
+      it('leaves a row she moved to another combo alone', async () => {
+        const rows = await saveFoodDuring('Race Move', (id, req) =>
+          samWrites(id, { food: bowl.id, comboOverride: [{ food: oats.id, qty: 3 }] }, req),
+        )
+        expect(rows).toMatchObject([{ food: bowl.id, comboOverride: [{ food: oats.id, qty: 3 }] }])
+      })
+    })
+
+    it('someone taking over the row in the admin and the change both finish', async () => {
+      const { combo, row } = await comboRow('Race Take Over', [{ food: raisins.id, qty: 1 }])
+      const open = await payload.create({
+        collection: 'payload-locked-documents',
+        data: {
+          document: { relationTo: 'check-offs', value: row.id },
+          user: { relationTo: 'users', value: sam.id },
+        },
+      })
+      const takeOver = await createLocalReq({ user: alex }, payload)
+      await initTransaction(takeOver)
+      let change: Promise<unknown>
+      try {
+        const db = await transactionDb(takeOver, 'test')
+        await db.execute(
+          sql`update payload_locked_documents set updated_at = now() where id = ${open.id}`,
+        )
+        change = payload.update({
+          collection: 'foods',
+          id: combo.id,
+          data: PLAIN,
+          user: alex,
+          overrideAccess: false,
+        })
+        expect(await doneOrQueued(payload, change)).toBe(false)
+        await db.execute(
+          sql`insert into payload_locked_documents_rels (parent_id, path, check_offs_id) values (${open.id}, 'document', ${row.id})`,
+        )
+        await commitTransaction(takeOver)
+      } finally {
+        await killTransaction(takeOver)
+      }
+      await change
+      expect(await storedOverride(row.id)).toHaveLength(0)
+    })
+
+    it('a row left with an override after the change can still be ticked', async () => {
+      const { combo, row } = await comboRow('Race Leftover', [{ food: raisins.id, qty: 1 }])
+      await payload.db.updateOne({
+        collection: 'foods',
+        id: combo.id,
+        data: { isCombo: false },
+      })
+      expect((await samWrites(row.id, { checked: true })).checked).toBe(true)
     })
   })
 
@@ -312,7 +569,7 @@ describe('ephemeral combo override', () => {
     // Dinner change -> real regeneration. The checked overridden row's
     // identity (slot + bowl) matches the incoming dinner2 item, so it
     // survives with its override intact.
-    await call('/daily/answers', 'post', alex, { dinner: dinner2.id })
+    await callEndpoint('/daily/answers', 'post', alex, { dinner: dinner2.id })
     const afterChecked = await bowlRow(alex)
     expect(afterChecked.id).toBe(mine.id)
     expect(afterChecked.checked).toBe(true)
@@ -321,14 +578,8 @@ describe('ephemeral combo override', () => {
 
     // Uncheck it; the next regeneration (dinner back) replaces the row and
     // the override dies with it (ephemeral by construction).
-    await payload.update({
-      collection: 'check-offs',
-      id: mine.id,
-      data: { checked: false },
-      user: alex,
-      overrideAccess: false,
-    })
-    await call('/daily/answers', 'post', alex, { dinner: dinner.id })
+    await setChecked(alex, mine.id, false)
+    await callEndpoint('/daily/answers', 'post', alex, { dinner: dinner.id })
     const regenerated = await bowlRow(alex)
     expect(regenerated.id).not.toBe(mine.id)
     expect(regenerated.hasComboOverride).toBe(false)

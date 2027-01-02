@@ -3,8 +3,7 @@ import config from '@/payload.config'
 
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { DailyHealthTotal, User, WeightReading } from '@/payload-types'
-import { createSessionCookie } from '@/lib/auth/sessions'
-import { cookiePair, graphqlCall, restCall, type CallOptions } from './helpers/rest'
+import { graphqlCall, restCall, signedInUser, type CallOptions } from './helpers/rest'
 
 // wellness#56: the sync token authenticates the ingest endpoint and nothing
 // else. Every other /api route treats a request carrying only the token as
@@ -25,11 +24,11 @@ const asCookie: CallOptions = {}
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
-  sam = await payload.create({
-    collection: 'users',
-    data: { name: 'Scope Sam', email: 'sync-scope-sam@example.com', role: 'admin' },
-  })
-  samCookie = cookiePair(await createSessionCookie(payload, sam))
+  ;({ user: sam, cookie: samCookie } = await signedInUser(payload, {
+    name: 'Scope Sam',
+    email: 'sync-scope-sam@example.com',
+    role: 'admin',
+  }))
   token = (await restCall('POST', 'health-sync/token', { cookie: samCookie })).body.token
   asToken.bearer = token
   asToken.origin = null

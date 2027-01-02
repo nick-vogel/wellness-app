@@ -11,6 +11,8 @@ import {
   type KeyedResource,
 } from '@/lib/keyedResource'
 import { formatRowLabel } from '@/lib/rowLabel'
+import { getJson } from './adminFetch'
+import { relationshipId } from './relationshipId'
 
 // Collapsed-row labels with the row's macros for the template `rows` and combo
 // `components` arrays. A row label can only see its OWN form values ({ food:
@@ -38,17 +40,16 @@ const flush = () => {
   const ids = [...(pending ?? [])]
   pending = null
   if (ids.length === 0) return
-  void fetch(`/api/daily/per-unit?ids=${ids.join(',')}`, { credentials: 'include' })
-    .then((res) => (res.ok ? (res.json() as Promise<Record<string, PerUnitEntry>>) : null))
-    .catch(() => null)
-    .then((json) => {
+  void getJson<Record<string, PerUnitEntry>>(`/api/daily/per-unit?ids=${ids.join(',')}`).then(
+    (res) => {
       for (const id of ids) {
-        const entry = json?.[id] ?? null
+        const entry = (res.ok ? res.data[id] : undefined) ?? null
         if (entry) settled.set(id, entry)
         for (const resolve of waiters.get(id) ?? []) resolve(entry)
         waiters.delete(id)
       }
-    })
+    },
+  )
 }
 
 const resolvePerUnit = (id: string): Promise<PerUnitEntry | null> => {
@@ -67,14 +68,6 @@ const resolvePerUnit = (id: string): Promise<PerUnitEntry | null> => {
   })
 }
 
-const idOf = (value: unknown): string | undefined => {
-  if (value == null || value === '') return undefined
-  if (typeof value === 'object' && 'id' in value) {
-    return String((value as { id: string | number }).id)
-  }
-  return String(value)
-}
-
 export const ArrayRowMacros: React.FC = () => {
   const { data, rowNumber } = useRowLabel<{
     mealSlot?: string
@@ -82,7 +75,7 @@ export const ArrayRowMacros: React.FC = () => {
     qty?: unknown
   }>()
 
-  const foodId = idOf(data?.food)
+  const foodId = relationshipId(data?.food)
   const qty = typeof data?.qty === 'number' ? data.qty : NaN
   const slot = typeof data?.mealSlot === 'string' ? `Meal ${data.mealSlot} - ` : ''
 

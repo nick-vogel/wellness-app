@@ -353,7 +353,7 @@ test('a tap anywhere on a quick row opens it, in both modes', async ({ browser }
   await gotoHydrated(alex, `${SITE_URL}/`)
   const logRow = alex.getByTestId(`log-row-${id}`)
   await expect(alex.getByTestId(`log-calories-${id}`)).toHaveText('180 cal')
-  await expect(logRow.getByRole('button')).toHaveCount(1)
+  await expect(logRow.getByRole('button')).toHaveCount(2)
   await expect(logRow.locator('button button')).toHaveCount(0)
   await tapCentre(alex, alex.getByTestId(`log-calories-${id}`))
   await expect(dialog).toBeVisible()
@@ -455,7 +455,7 @@ test('a failed quick entry action says why inside the open dialog and keeps what
   await expect(dialog.getByTestId('quick-edit-calories')).toHaveValue('333')
 
   // Remove, from the same open dialog: the retry replaces the edit's message.
-  await refuse(`**/api/check-offs/${teaId}`, 'DELETE')
+  await refuse(`**/api/check-offs/${teaId}?**`, 'DELETE')
   message = 'QE remove refused'
   await dialog.getByTestId('quick-remove').click()
   await expectOnlyInside(dialog, message)

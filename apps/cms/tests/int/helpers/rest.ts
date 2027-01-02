@@ -1,5 +1,8 @@
 import config from '@/payload.config'
 import { GRAPHQL_POST, REST_DELETE, REST_GET, REST_PATCH, REST_POST } from '@payloadcms/next/routes'
+import type { Payload } from 'payload'
+import { createSessionCookie } from '@/lib/auth/sessions'
+import type { User } from '@/payload-types'
 
 // Drives Payload's real Next.js REST and GraphQL route handlers, so the auth
 // strategies, csrf allowlist and access rules all run as they do in prod.
@@ -40,6 +43,15 @@ const buildHeaders = ({ cookie, bearer, body, rawBody, origin }: CallOptions) =>
 
 /** `cookiePair(await createSessionCookie(payload, user))` gives a Cookie header value. */
 export const cookiePair = (setCookie: string): string => setCookie.split(';')[0]!
+
+/** A new member with a live session. All specs share one database, so each email is used once. */
+export const signedInUser = async (
+  payload: Payload,
+  data: Pick<User, 'name' | 'email' | 'role'>,
+): Promise<{ user: User; cookie: string }> => {
+  const user = await payload.create({ collection: 'users', data })
+  return { user, cookie: cookiePair(await createSessionCookie(payload, user)) }
+}
 
 export const restCall = async (
   method: keyof typeof handlers,

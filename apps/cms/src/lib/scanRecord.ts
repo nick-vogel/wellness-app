@@ -3,34 +3,19 @@ import { UNKNOWN_READING } from './openFoodFacts'
 
 // A stored `scans` row, read back as the thing the confirm form takes (#32).
 //
-// Slice two is the ONLY path by which the scanner writes to `foods`, and it goes
-// through the SAME confirm-and-correct form the "Add an item" scan already uses.
-// That form takes a prefill, so the history entry has to become one, and this is
-// where that conversion lives.
-//
-// IT LIVES IN THE CMS rather than in `apps/site` for the same reason
-// `openFoodFacts.ts` does: `apps/site` has no test runner, and this conversion
-// is the one part of slice two an integration test can observe. The site imports
-// it through the `@wellness/scan-record` path alias in `apps/site/tsconfig.json`.
+// It lives in the cms because `apps/site` has no test runner. The site imports it
+// as `@wellness/scan-record`.
 //
 // NOTHING IS RE-DERIVED HERE. The row already holds the reading the member acted
 // on; re-reading the raw product would let a later change to `mapProduct` or to
 // the ingredient heuristic rewrite what a two month old entry says, which is the
 // exact defect the event log exists to prevent.
 
-// WHY THE ROW SHAPE IS WRITTEN OUT HERE rather than derived from the generated
-// `Scan` type, which is what the project's Payload rule would otherwise ask for.
-//
-// This module is imported by `apps/site` through the `@wellness/scan-record`
-// path alias, and `apps/cms/src/payload-types.ts` declares `module 'payload'`.
-// The site has no `payload` dependency, so importing it from here fails the
-// site's typecheck with TS2664 even as a type-only import. That is the same
-// constraint `packages/types` exists for: the site gets a .d.ts COPY, never the
-// generated file.
-//
-// The rename risk that would otherwise follow is closed by a compile-time
-// assignability check in `tests/int/scan-to-food.int.spec.ts`, where `Scan` DOES
-// resolve. A column rename fails `pnpm typecheck` in the cms.
+// The row shape is written out here, not taken from the generated `Scan` type.
+// The site imports this file and has no `payload` dependency, and
+// `payload-types.ts` declares `module 'payload'`, so even a type-only import
+// fails its typecheck with TS2664. A check in `tests/int/scan-to-food.int.spec.ts`
+// fails `pnpm typecheck` in the cms when a column is renamed.
 
 /** One allergen as the row stores it. Structural, so a `Scan` doc satisfies it. */
 export type StoredReading = {
@@ -71,8 +56,8 @@ export const storedReading = (stored: StoredReading | null | undefined): Allerge
 
 /**
  * The 100 g basis, which is what `mapProduct` falls back to when the packet gave
- * no serving weight. A stored hit always carries a weight, so this only stands
- * in for a row written before the column existed.
+ * no serving weight. `POST /api/scan` always stores a weight on a hit. This
+ * covers a row created another way.
  */
 const FALLBACK_BASIS = 100
 
@@ -87,21 +72,25 @@ export type RecordedScan = {
 /**
  * A history entry, as the confirm-and-correct form takes it.
  *
- * A row with NO PRODUCT NAME is a miss: Open Food Facts answered and had no data
- * for the barcode. It still gets a prefill of `null` and a reason of `miss`,
+ * A row with NO NAME AND NO SERVING WEIGHT is a miss: Open Food Facts answered and
+ * had no data for the barcode. The name alone does not say so, because it has
+ * products nobody has named, and every hit records a weight (`mapProduct` falls
+ * back to 100 g). A miss still gets a prefill of `null` and a reason of `miss`,
  * which is the branch the form already handles, so the member types the numbers
  * off the packet and the BARCODE is kept rather than retyped. A rate limited
  * lookup never reaches here at all, because it writes no row.
  */
 export const recordedScan = (row: ScanRow): RecordedScan => {
-  if (!row.productName) return { prefill: null, barcode: row.barcode, reason: 'miss' }
-
   const macros = row.macros
+  if (!row.productName && (macros?.gramsPerServing ?? null) === null) {
+    return { prefill: null, barcode: row.barcode, reason: 'miss' }
+  }
+
   return {
     barcode: row.barcode,
     reason: null,
     prefill: {
-      name: row.productName,
+      name: row.productName ?? '',
       // `?? null` and never `?? 0`. A zero is a claim, an empty figure is an
       // honest gap, and the form is what turns the gap into a visible,
       // correctable 0 the member can see it filled in.

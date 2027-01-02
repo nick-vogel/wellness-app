@@ -1,16 +1,18 @@
-import { APIError, type CollectionConfig, type NumberFieldSingleValidation } from 'payload'
+import {
+  APIError,
+  type CollectionConfig,
+  type NumberFieldSingleValidation,
+  type PayloadRequest,
+} from 'payload'
 import { number } from 'payload/shared'
 
-import { comboPerUnit, netCarbs, type FoodLike } from '../lib/macros'
-import { worstAllergenStatus, type AllergenStatus } from '../lib/openFoodFacts'
-
-// A relationship value in hook data can be a plain id or a populated doc.
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
+import type { Food } from '@/payload-types'
+import { idOf } from '../lib/idOf'
+import { listUses } from '../lib/listUses'
+import { lockForDelete, lockRow } from '../lib/lockRow'
+import { comboPerUnit, netCarbs } from '../lib/macros'
+import { worstAllergenStatus } from '../lib/openFoodFacts'
+import { STATUS_OPTIONS } from './Scans'
 
 // Macros are stored only on plain foods; a combo's macros compute from its
 // components (Decision 1), so the fields are optional there. A custom
@@ -44,6 +46,52 @@ const gramsPerServingValidate: NumberFieldSingleValidation = (value, options) =>
     return 'Leave empty for a food with no sensible weight; otherwise it must be greater than zero.'
   }
   return number(value, options)
+}
+
+/**
+ * A combo's component rows, each with its plain food, or none when it does not
+ * resolve: the food is missing, or is itself a combo.
+ *
+ * No context flag on this nested find: createLocalReq assigns the merged context
+ * BACK onto the passed req, so a flag here would stick to the caller's request
+ * and blank netCarbs for every food read after the first combo. Recursion is
+ * instead impossible by construction: the find returns only plain foods, and
+ * plain foods never query.
+ */
+const resolveComponents = async (
+  rows: Food['components'],
+  req: PayloadRequest,
+): Promise<{ food: Food | undefined; qty: number }[]> => {
+  const components = (rows ?? []).map((row) => ({ id: idOf(row.food), qty: row.qty ?? 0 }))
+  const ids = components.flatMap(({ id }) => (id === undefined ? [] : [id]))
+  if (ids.length === 0) return []
+  const found = await req.payload.find({
+    collection: 'foods',
+    where: { and: [{ id: { in: ids } }, { isCombo: { not_equals: true } }] },
+    depth: 0,
+    pagination: false,
+    req,
+  })
+  const byId = new Map(found.docs.map((doc) => [String(doc.id), doc]))
+  return components.map(({ id, qty }) => ({ food: byId.get(String(id)), qty }))
+}
+
+const lookups = new WeakMap<object, ReturnType<typeof resolveComponents>>()
+
+/**
+ * One lookup for the gluten, dairy and netCarbs hooks of one combo read.
+ *
+ * Payload starts a document's field hooks together and hands each the same
+ * `doc`, so the first starts the lookup and the others join it. It is dropped
+ * once it settles, because a `doc` can be read again after a write (findByID
+ * takes one as `data`). Never keep it on req.context, which outlives the read.
+ */
+const componentsOf = (doc: Partial<Food>, req: PayloadRequest) => {
+  const running = lookups.get(doc)
+  if (running) return running
+  const lookup = resolveComponents(doc.components, req).finally(() => lookups.delete(doc))
+  lookups.set(doc, lookup)
+  return lookup
 }
 
 export const Foods: CollectionConfig = {
@@ -95,11 +143,9 @@ export const Foods: CollectionConfig = {
             .map((row: { food?: unknown }) => idOf(row.food))
             .filter((id: unknown): id is string | number => id !== undefined)
 
-          // A combo may not contain ITSELF (found in testing 2026-07-09:
-          // flipping a seeded food to a combo and picking it as its own
-          // component passes the combo-of-combo check because the self row
-          // is excluded from macro computation - the combo then silently
-          // counts only its other components).
+          // A combo may not contain ITSELF: it would silently count only its
+          // other components. A plain food being made a combo is still plain
+          // in the database here, so the nesting check below lets it through.
           if (
             currentId &&
             componentIds.some((id: string | number) => String(id) === String(currentId))
@@ -146,31 +192,43 @@ export const Foods: CollectionConfig = {
         return data
       },
     ],
+    beforeChange: [
+      // The admin hides a plain food's components, so any left behind would
+      // refuse the delete of a food nobody can see is used.
+      ({ data }) => (data.isCombo ? data : { ...data, components: [] }),
+    ],
     afterChange: [
-      // Flipping a combo to a plain food orphans any day-of overrides that
-      // ride on rows serving it - they would lie dormant and silently
-      // reactivate on a flip back (review advisory). Clear them.
-      async ({ doc, previousDoc, req }) => {
-        if (previousDoc?.isCombo && !doc.isCombo) {
-          // Filter for a non-empty override in code: `exists` cannot target
-          // an array field on db-postgres.
-          const rows = await req.payload.find({
+      // The same for the day-of overrides on rows serving a plain food, which
+      // would also come back to life if it is made a combo again. Every save of
+      // a plain food looks, not only the one that made it plain: a tick in
+      // flight then can write its row's old override back.
+      async ({ data, doc, operation, previousDoc, req }) => {
+        // `doc` holds only the fields the caller's `select` asked for.
+        const isCombo = [doc, data, previousDoc].find((d) => d && 'isCombo' in d)?.isCombo
+        if (operation === 'create' || isCombo) return doc
+        const overridden = () =>
+          req.payload.find({
             collection: 'check-offs',
-            where: { food: { equals: doc.id } },
+            where: { and: [{ food: { equals: doc.id } }, { 'comboOverride.id': { exists: true } }] },
             depth: 0,
-            limit: 100,
+            // Every row: one past a page limit would keep its override and
+            // reactivate it on a flip back (wellness#132).
+            pagination: false,
             req,
           })
-          for (const row of rows.docs) {
-            if ((row.comboOverride ?? []).length === 0) continue
-            await req.payload.update({
-              collection: 'check-offs',
-              id: row.id,
-              data: { comboOverride: [] },
-              depth: 0,
-              req,
-            })
-          }
+        // Payload's update writes the whole row back, so it must read what a
+        // member's write in flight leaves: a tick, no row at all, or another food.
+        for (const row of (await overridden()).docs) {
+          await lockRow(req, 'check_offs', row.id, 'no key update')
+        }
+        for (const row of (await overridden()).docs) {
+          await req.payload.update({
+            collection: 'check-offs',
+            id: row.id,
+            data: { comboOverride: [] },
+            depth: 0,
+            req,
+          })
         }
         return doc
       },
@@ -185,6 +243,7 @@ export const Foods: CollectionConfig = {
         // overrides; wellness#52 made a day row's food optional). Deleting an
         // unreferenced gating food is allowed and simply removes the gate
         // (intended).
+        await lockForDelete(req, 'foods', id, 'food')
         const [combos, templates, dayRows, overrides] = await Promise.all([
           req.payload.find({
             collection: 'foods',
@@ -221,18 +280,25 @@ export const Foods: CollectionConfig = {
         ) {
           const parts: string[] = []
           if (combos.docs.length > 0) {
-            parts.push(`combos: ${combos.docs.map((d) => `"${d.name}"`).join(', ')}`)
+            parts.push(`combos: ${listUses(combos.totalDocs, combos.docs.map((d) => d.name))}`)
           }
           if (templates.docs.length > 0) {
-            parts.push(`day templates: ${templates.docs.map((d) => `"${d.title}"`).join(', ')}`)
+            parts.push(`day templates: ${listUses(templates.totalDocs, templates.docs.map((d) => d.title))}`)
           }
           if (dayRows.docs.length > 0) {
-            parts.push("a member's day (remove it from their day first)")
+            parts.push("a member's day")
           }
           if (overrides.docs.length > 0) {
-            parts.push("a member's day-of combo override (retry after their day rolls over)")
+            parts.push("a combo changed on a member's day")
           }
-          throw new APIError(`Cannot delete this food: referenced by ${parts.join('; ')}.`, 400)
+          const kept =
+            dayRows.docs.length > 0 || overrides.docs.length > 0
+              ? ' Days are kept as history, so this food cannot be deleted while one uses it.'
+              : ''
+          throw new APIError(
+            `Cannot delete this food: referenced by ${parts.join('; ')}.${kept}`,
+            400,
+          )
         }
       },
     ],
@@ -369,59 +435,25 @@ export const Foods: CollectionConfig = {
         type: 'select' as const,
         defaultValue: 'unknown',
         admin: { readOnly: true },
-        options: [
-          { label: 'Listed as an ingredient', value: 'contains' },
-          { label: 'May be present in traces', value: 'traces' },
-          { label: 'Not listed in Open Food Facts', value: 'absent' },
-          { label: 'No data', value: 'unknown' },
-        ],
+        options: STATUS_OPTIONS,
         hooks: {
           // A COMBO'S VALUE IS DERIVED, not stored. The stored column is never
           // written for a combo (the scan only ever creates plain foods), so
           // overriding on read gives ONE field path that is correct for both
-          // kinds, which is what the picker wants. Same shape as netCarbs below,
-          // and the same recursion argument: the nested find returns only plain
-          // foods, and plain foods never query.
+          // kinds, which is what the picker wants.
           afterRead: [
-            async ({ data, value, req, context }) => {
-              if (!data?.isCombo || context?.skipVirtualMacros) return value ?? 'unknown'
-
-              const componentIds = (data.components ?? [])
-                .map((row: { food?: unknown }) => idOf(row.food))
-                .filter((id: unknown): id is string | number => id !== undefined)
-              // Nothing was checked, so nothing can be said about the dish.
-              if (componentIds.length === 0) return 'unknown'
-
-              const found = await req.payload.find({
-                collection: 'foods',
-                where: {
-                  and: [{ id: { in: componentIds } }, { isCombo: { not_equals: true } }],
-                },
-                depth: 0,
-                limit: componentIds.length,
-                req,
-              })
-              const byId = new Map(found.docs.map((doc) => [String(doc.id), doc]))
+            async ({ data, value, req }) => {
+              if (!data?.isCombo) return value ?? 'unknown'
 
               // An unresolvable component counts as `unknown` rather than being
               // skipped. Dropping it would let a combo with a missing component
-              // report `absent` off whichever foods happened to resolve.
-              //
-              // This is DEFENSIVE, and known to be: two guards already make it
-              // unreachable, since a combo may not nest (beforeValidate) and a
-              // referenced food may not be deleted (beforeDelete), so a
-              // component id always comes back. Mutation testing flagged the
-              // branch as untested and the chase found the guards rather than a
-              // gap. It stays because it costs nothing and fails safe, and
-              // food-allergens.int.spec.ts pins both guards so this comment
-              // cannot quietly stop being true.
-              const statuses = (data.components ?? []).map((row: { food?: unknown }) => {
-                const doc = byId.get(String(idOf(row.food))) as
-                  | { allergens?: Record<string, AllergenStatus | null> }
-                  | undefined
-                return doc?.allergens?.[allergen] ?? 'unknown'
-              })
-
+              // report `absent` off whichever foods happened to resolve. Two
+              // guards make it unreachable today, a combo may not nest and a
+              // referenced food may not be deleted, and food-model.int.spec.ts
+              // pins both.
+              const statuses = (await componentsOf(data, req)).map(
+                ({ food }) => food?.allergens?.[allergen] ?? 'unknown',
+              )
               return worstAllergenStatus(statuses)
             },
           ],
@@ -446,40 +478,16 @@ export const Foods: CollectionConfig = {
       },
       hooks: {
         afterRead: [
-          async ({ data, req, context }) => {
-            if (!data || context?.skipVirtualMacros) return null
+          async ({ data, req }) => {
+            if (!data) return null
             if (!data.isCombo) {
               return netCarbs({
                 carbs: data.macros?.carbs ?? 0,
                 fiber: data.macros?.fiber ?? 0,
               })
             }
-            const componentIds = (data.components ?? [])
-              .map((row: { food?: unknown }) => idOf(row.food))
-              .filter((id: unknown): id is string | number => id !== undefined)
-            if (componentIds.length === 0) return 0
-            // No context flag on this nested find: createLocalReq assigns
-            // the merged context BACK onto the passed req, so a flag here
-            // would stick to the caller's request and blank netCarbs for
-            // every food read after the first combo. Recursion is instead
-            // impossible by construction: the find returns only plain
-            // foods (matching comboPerUnit's semantics, which ignores
-            // combo components), and plain foods never query.
-            const found = await req.payload.find({
-              collection: 'foods',
-              where: {
-                and: [{ id: { in: componentIds } }, { isCombo: { not_equals: true } }],
-              },
-              depth: 0,
-              limit: componentIds.length,
-              req,
-            })
-            const byId = new Map(found.docs.map((doc) => [String(doc.id), doc as FoodLike]))
-            const resolved = (data.components ?? []).flatMap(
-              (row: { food?: unknown; qty?: number | null }) => {
-                const food = byId.get(String(idOf(row.food)))
-                return food && !food.isCombo ? [{ food, qty: row.qty ?? 0 }] : []
-              },
+            const resolved = (await componentsOf(data, req)).flatMap(
+              ({ food, qty }) => (food ? [{ food, qty }] : []),
             )
             return netCarbs(comboPerUnit({ isCombo: true }, resolved))
           },

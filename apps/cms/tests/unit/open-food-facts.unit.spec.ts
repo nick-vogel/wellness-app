@@ -1,7 +1,7 @@
 import { readFileSync } from 'fs'
 import { join } from 'path'
 
-import { describe, it, expect } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 
 import {
   allergenReading,
@@ -13,14 +13,7 @@ import {
   type OffResponse,
 } from '@/lib/openFoodFacts'
 
-// v2 AC 17, 18: the Open Food Facts mapping.
-//
-// Every fixture here is a RECORDED REAL RESPONSE from the live API (captured
-// 2026-07-13), not an invention. That matters: the two bugs this file exists to
-// prevent are both things you only see in real data.
-//   1. A serving_size of "45 g" - BARE, no parentheses. Phase 4's name parser
-//      requires parentheses and would silently drop it.
-//   2. A miss returns HTTP 200 with status:0, so `res.ok` is not the hit test.
+// Every fixture is a response recorded from the live API.
 
 const fixture = (barcode: string): OffResponse =>
   JSON.parse(
@@ -32,10 +25,8 @@ const CRUESLY = '3168930010265' // serving_size "45 g"  <- BARE
 const COKE = '5449000000996' // serving_size "1 portion (330 ml)" <- VOLUME, no fibre
 const BISCUITS = '8000500310427' // serving_size "13.8 g", no fibre
 const NUTELLA = '3017620422003' // allergens listed, and gluten is NOT among them
-const MISS = '0000000000000' // status 0, HTTP 200
-// The two products ADR 0001 was written around, recorded 2026-09-11. Both carry
-// an EMPTY allergens_tags and name the allergen only in `ingredients`, which is
-// the exact shape the old rule reported as `absent`.
+const MISS = '0000000000000' // an INVALID code: status 0, HTTP 200
+// Both carry an EMPTY allergens_tags and name the allergen only in `ingredients`.
 const FROSTED_FLAKES = '0041192100437' // en:malt-flavouring, no allergen tags
 const MOZZARELLA = '0011150521369' // en:cultured-pasteurized-reduced-fat-milk
 
@@ -47,6 +38,7 @@ describe('parseServingSize', () => {
     expect(parseServingSize('45 g')).toBe(45)
     expect(parseServingSize('30g')).toBe(30)
     expect(parseServingSize('13.8 g')).toBe(13.8)
+    expect(parseServingSize('0.5g')).toBe(0.5)
     expect(parseServingSize('100 grams')).toBe(100)
   })
 
@@ -77,27 +69,12 @@ describe('parseServingSize', () => {
     expect(parseServingSize('500mg')).toBeNull()
   })
 
-  // THE ONE THAT NEARLY SHIPPED. Open Food Facts is European-heavy and real
-  // products carry comma decimals. Without a comma branch AND a left-boundary
-  // guard, `\d+` matched only the FRACTIONAL part: "15,2 g" parsed as 2 GRAMS.
-  //
-  // And it counted as a SUCCESSFUL parse, so `servingFromLabel` went true and the
-  // "these are per 100 g" warning was suppressed. A 15.2 g biscuit would save as
-  // "1 serving = 2 g", every serving-based number would be off by 7.6x, and
-  // nothing on screen would look the least bit wrong.
+  // Read as its last digits, a comma decimal would still count as a parse and
+  // suppress the "these are per 100 g" warning.
   it('reads a COMMA decimal, and does not mistake its fractional part for the whole', () => {
     expect(parseServingSize('15,2 g')).toBe(15.2)
     expect(parseServingSize('13,7 g')).toBe(13.7)
     expect(parseServingSize('33,3g')).toBe(33.3)
-
-    // The bug, stated: the tail of the number must never be read as the number.
-    expect(parseServingSize('15,2 g')).not.toBe(2)
-    expect(parseServingSize('33,3g')).not.toBe(3)
-  })
-
-  it('still reads a dot decimal', () => {
-    expect(parseServingSize('15.2 g')).toBe(15.2)
-    expect(parseServingSize('0.5g')).toBe(0.5)
   })
 
   it('REFUSES a thousands separator rather than reading it as a decimal', () => {
@@ -107,7 +84,6 @@ describe('parseServingSize', () => {
     // thousands separator and the string is refused.
     expect(parseServingSize('1,000 g')).toBeNull()
     expect(parseServingSize('1.000 g')).toBeNull()
-    expect(parseServingSize('1,000 g')).not.toBe(1)
   })
 
   it('does not read kilograms as grams', () => {
@@ -159,20 +135,6 @@ describe('mapProduct: the 100 g fallback', () => {
     expect(prefill.servingFromLabel).toBe(false)
     // Macros stay per-100g, so the pair is consistent: 42 kcal per 100 g.
     expect(prefill.macros.calories).toBe(42)
-
-    // The bug this guards: reading 330 ml as 330 g would scale everything by 3.3.
-    expect(prefill.gramsPerServing).not.toBe(330)
-    expect(prefill.macros.calories).not.toBeCloseTo(138.6, 1)
-  })
-
-  it('the fallback is a CONSISTENT pair, not an invented weight', () => {
-    // This is the property that makes the fallback safe rather than a guess:
-    // macros describe exactly `gramsPerServing` grams of the food. Entering 30 g
-    // later gives 0.3 servings, and 0.3 x 42 = 12.6 kcal, which is the truth for
-    // 30 g of a 42 kcal/100 g product.
-    const prefill = mapProduct(fixture(COKE).product!)
-    const servings = 30 / prefill.gramsPerServing
-    expect(servings * prefill.macros.calories!).toBeCloseTo(12.6, 5)
   })
 })
 
@@ -184,7 +146,6 @@ describe('mapProduct: a missing nutriment is UNKNOWN, not zero', () => {
     // food entering the database claiming 0 g fibre would make every day it
     // landed on quietly wrong.
     expect(prefill.macros.fiber).toBeNull()
-    expect(prefill.macros.fiber).not.toBe(0)
 
     // ...while the macros it DOES have are still mapped.
     expect(prefill.macros.calories).not.toBeNull()
@@ -192,7 +153,7 @@ describe('mapProduct: a missing nutriment is UNKNOWN, not zero', () => {
 })
 
 // The gluten + dairy check. The allergen fields on these fixtures were recorded
-// from the live API on 2026-08-03, when FIELDS was widened to request them.
+// from the live API on 2026-08-03.
 //
 // The thing under test is not really "does it find en:gluten". It is that FOUR
 // states survive: `absent` and `unknown` must never collapse into one another,
@@ -212,7 +173,6 @@ describe('allergenReading: the verdict', () => {
     // "contains dairy" would be wrong in the other direction, and a member who
     // learns the check overstates will stop reading it.
     expect(allergenReading(fixture(CRUESLY).product!, 'dairy').status).toBe('traces')
-    expect(allergenReading(fixture(CRUESLY).product!, 'dairy').status).not.toBe('contains')
   })
 
   it('reads a product WITH allergen data that omits the tag as absent', () => {
@@ -226,30 +186,19 @@ describe('allergenReading: the verdict', () => {
     expect(allergenReading(fixture(KIT).product!, 'dairy').status).toBe('absent')
   })
 
-  // INVERTED BY ADR 0001, and the old assertion is the defect. It read empty
-  // allergen tags plus any ingredients text as `absent`, on the theory that
-  // somebody had looked. Nobody had: an ingredient list is entered by a
-  // different contributor, for a different purpose, than the allergen tags.
+  // ADR 0001: a filled-in ingredient list does not mean anyone filled in the tags.
   it('treats EMPTY allergen tags as unknown, whatever the ingredients say', () => {
     const coke = fixture(COKE).product!
     expect(coke.allergens_tags).toEqual([])
     expect(allergenReading(coke, 'gluten').status).toBe('unknown')
-    expect(allergenReading(coke, 'gluten').status).not.toBe('absent')
   })
 
-  // THE ONE THAT MATTERS. Constructed rather than recorded on purpose: this state
-  // is defined by the ABSENCE of every field, and a recorded response cannot show
-  // an absence more convincingly than a literal can. (The search endpoint that
-  // would have found a real data-sparse product returns 503 to unauthenticated
-  // callers, so recording one was not on the table either.)
+  // Built by hand on purpose: the state is the absence of every field.
   it('says UNKNOWN when there is no allergen data at all', () => {
     const sparse = { product_name: 'Some local bakery loaf' }
 
     expect(allergenReading(sparse, 'gluten').status).toBe('unknown')
     expect(allergenReading(sparse, 'dairy').status).toBe('unknown')
-
-    // Stated as the bug it prevents: an empty record must not read as free-from.
-    expect(allergenReading(sparse, 'gluten').status).not.toBe('absent')
   })
 
   it('does not mistake an empty array for evidence', () => {
@@ -279,12 +228,6 @@ describe('allergenReading: the verdict', () => {
   })
 })
 
-// THE INGREDIENT HEURISTIC (docs/adr/0001-allergen-data-source.md).
-//
-// It exists because of the two products below, and it is allowed to be crude
-// because of its asymmetry: it may only ever RAISE a verdict to `contains`. A
-// false `contains` costs the member one look at the packet. A false `absent`
-// costs them a reaction.
 describe('the ingredient heuristic', () => {
   it('catches Frosted Flakes, which the old rule reported as gluten absent', () => {
     // The whole reason ADR 0001 exists. allergens_tags is `[]`, and the only
@@ -296,9 +239,6 @@ describe('the ingredient heuristic', () => {
     expect(reading.status).toBe('contains')
     expect(reading.source).toBe('ingredients')
     expect(reading.matched).toContain('en:malt-flavouring')
-
-    // Stated as the bug: this product must never read as free from gluten.
-    expect(reading.status).not.toBe('absent')
   })
 
   it('catches shredded mozzarella, which the old rule reported as dairy absent', () => {
@@ -333,7 +273,6 @@ describe('the ingredient heuristic', () => {
   it('never produces TRACES, which only a tag field can say', () => {
     const reading = allergenReading({ ingredients: [{ id: 'en:wheat-flour' }] }, 'gluten')
     expect(reading.status).toBe('contains')
-    expect(reading.status).not.toBe('traces')
   })
 
   it('walks NESTED ingredients, where a compound one hides its allergen', () => {
@@ -347,8 +286,6 @@ describe('the ingredient heuristic', () => {
   // The deny list, term by term. Each of these matches a term above and is NOT
   // the allergen, so without the deny list every one is a wrong warning.
   it('does not read maltodextrin as gluten', () => {
-    // The ADR's worked example: three of the five wrong verdicts in the spike's
-    // free-text pass were this ingredient.
     expect(allergenReading({ ingredients: [{ id: 'en:maltodextrin' }] }, 'gluten').status).toBe(
       'unknown',
     )
@@ -356,15 +293,6 @@ describe('the ingredient heuristic', () => {
 
   it('does not read buckwheat as gluten', () => {
     expect(allergenReading({ ingredients: [{ id: 'en:buckwheat-flour' }] }, 'gluten').status).toBe(
-      'unknown',
-    )
-  })
-
-  it('does not read coconut milk or peanut butter as dairy', () => {
-    expect(allergenReading({ ingredients: [{ id: 'en:coconut-milk' }] }, 'dairy').status).toBe(
-      'unknown',
-    )
-    expect(allergenReading({ ingredients: [{ id: 'en:peanut-butter' }] }, 'dairy').status).toBe(
       'unknown',
     )
   })
@@ -380,6 +308,77 @@ describe('the ingredient heuristic', () => {
     expect(allergenReading({ ingredients: [{ id: 'en:Maltodextrin' }] }, 'gluten').status).toBe(
       'unknown',
     )
+  })
+
+  // "goat-milk" contains "oat-milk". With other tags filled in and milk missing
+  // from them, stripping it read as dairy `absent`. The names are from Open Food
+  // Facts' ingredient taxonomy.
+  it.each([
+    'en:goat-milk',
+    'en:whole-goat-milk',
+    'en:pasteurised-goat-milk',
+    'en:sheep-and-goat-milk',
+    'en:Goat milk powder',
+  ])('reads %s as dairy, though its name ends in a plant milk', (id) => {
+    const product = { allergens_tags: ['en:soybeans'], ingredients: [{ id }] }
+    expect(allergenReading(product, 'dairy').status).toBe('contains')
+  })
+
+  it.each(['en:licorice-milk-chocolate', 'en:almond-butterscotch', 'en:cashew-butterfat'])(
+    'reads %s as dairy, because a deny term is a whole word and not part of one',
+    (id) => {
+      const product = { allergens_tags: ['en:soybeans'], ingredients: [{ id }] }
+      expect(allergenReading(product, 'dairy').status).toBe('contains')
+    },
+  )
+
+  // Either milk chocolate with almonds or chocolate made with almond milk. The id
+  // cannot say which, so it takes the reading that costs a look at the packet.
+  it('reads almond milk chocolate as dairy, because it may be milk chocolate', () => {
+    const product = {
+      allergens_tags: ['en:nuts'],
+      ingredients: [{ id: 'en:almond-milk-chocolate' }],
+    }
+    expect(allergenReading(product, 'dairy').status).toBe('contains')
+  })
+
+  it.each([
+    'en:coconut-milk',
+    'en:coconut-milk-drink',
+    'en:almond-milk',
+    'en:soy-milk',
+    'en:soya-milk',
+    'en:oat-milk',
+    'en:organic-oat-milk-powder',
+    'en:rice-milk',
+    'en:cashew-milk',
+    'en:coconut-cream',
+    'en:peanut-butter',
+    'en:almond-butters',
+    'en:cashew-nut-butter',
+    'en:macadamia-nut-butter',
+    'en:hazelnut-butter',
+    'en:walnut-butter',
+    'en:coconut-butter',
+    'en:apple-butter',
+    'en:pure-cocoa-butter-chocolate',
+    'en:shea-butter',
+    'en:sunflower-butter',
+    'en:butternut-squash',
+    'en:cream-of-tartar',
+  ])('does not read %s as dairy', (id) => {
+    expect(matchedIngredients({ ingredients: [{ id }] }, 'dairy')).toEqual([])
+  })
+
+  it.each([
+    'en:corn-maltodextrin',
+    'en:maltodextrins',
+    'en:maltodextrine',
+    'en:maltitol-syrup',
+    'en:malic-acid',
+    'en:sprouted-buckwheat',
+  ])('does not read %s as gluten', (id) => {
+    expect(matchedIngredients({ ingredients: [{ id }] }, 'gluten')).toEqual([])
   })
 
   it('strips a deny term rather than skipping the whole ingredient', () => {
@@ -448,7 +447,11 @@ describe('worstAllergenStatus', () => {
   })
 })
 
-describe('fetchProduct: a MISS is HTTP 200 with status 0', () => {
+describe('fetchProduct', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   const respondWith = (body: unknown, status = 200): typeof fetch =>
     (async () =>
       ({
@@ -458,11 +461,43 @@ describe('fetchProduct: a MISS is HTTP 200 with status 0', () => {
       }) as unknown as Response) as unknown as typeof fetch
 
   it('treats status:0 as a MISS even though the response is 200 OK', async () => {
-    // THE TRAP. `if (!res.ok)` would sail straight past this and try to map an
-    // undefined product. Open Food Facts has no 404 path at all.
+    // An invalid code answers this way. `if (!res.ok)` would sail straight past
+    // it and try to map an undefined product.
     const result = await fetchProduct('0000000000000', respondWith(fixture(MISS)))
     expect(result.hit).toBe(false)
     if (!result.hit) expect(result.reason).toBe('miss')
+  })
+
+  it('treats a 404 with status:0 as a MISS, which is how an unknown product answers', async () => {
+    // The body Open Food Facts' server writes for a product it does not have
+    // (`display_product_api` in its `lib/ProductOpener/Display.pm`).
+    const body = { code: '123', status: 0, status_verbose: 'product not found' }
+    const result = await fetchProduct('123', respondWith(body, 404))
+    expect(result).toEqual({ hit: false, reason: 'miss' })
+  })
+
+  it('treats a 404 that is not that answer as an error, because nobody looked', async () => {
+    const unasked = { hit: false, reason: 'error', status: 404 }
+    expect(await fetchProduct('123', respondWith({}, 404))).toEqual(unasked)
+
+    const html = (async () =>
+      new Response('<h1>Not found</h1>', { status: 404 })) as unknown as typeof fetch
+    expect(await fetchProduct('123', html)).toEqual(unasked)
+  })
+
+  it('gives up after ten seconds when Open Food Facts never answers', async () => {
+    let waited: number | undefined
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      waited = ms
+      return AbortSignal.abort(new DOMException('timed out', 'TimeoutError'))
+    })
+    const silent = ((_url: string, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        if (init?.signal?.aborted) reject(init.signal.reason)
+      })) as unknown as typeof fetch
+
+    await expect(fetchProduct('123', silent)).rejects.toThrow('timed out')
+    expect(waited).toBe(10_000)
   })
 
   it('maps a real hit, and hands back the raw product too', async () => {
@@ -486,7 +521,7 @@ describe('fetchProduct: a MISS is HTTP 200 with status 0', () => {
   })
 
   it('treats any other failure as an error, not as a miss', async () => {
-    const result = await fetchProduct('123', respondWith({}, 500))
+    const result = await fetchProduct('123', respondWith({ status: 0 }, 500))
     expect(result.hit).toBe(false)
     if (!result.hit) expect(result.reason).toBe('error')
   })

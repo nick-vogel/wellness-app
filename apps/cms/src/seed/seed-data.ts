@@ -2,10 +2,9 @@
 //
 // The household's own spreadsheets and members file sit in docs/source-data,
 // which never leaves the private repo. SEED_DATA_DIR names any other folder,
-// such as the invented demo set in seed-demo/, and SEED_MEMBERS_FILE any other
-// members file. There is no fallback to the demo set: the cms image leaves
-// docs/ out, and a seed run in a prod container must stop, not quietly add the
-// demo household.
+// such as the invented demo set in seed-demo/. There is no fallback to the demo
+// set: the cms image leaves docs/ out, and a seed run in a prod container must
+// stop, not quietly add the demo household.
 import { existsSync, readFileSync } from 'fs'
 import path from 'path'
 
@@ -44,6 +43,27 @@ export const resolveSeedDataDir = (
   }
   return found
 }
+
+/**
+ * The name a folder's import record is kept under (seed-run.ts). Relative to
+ * apps/cms, so it is the same in the container and in a checkout.
+ */
+export const seedSource = ({ dir }: SeedDataDir, cwd: string = process.cwd()): string =>
+  path.relative(cwd, dir)
+
+/** SEED_OVERWRITE: import again over what the household has in the app. */
+export const seedOverwrites = (
+  env: Record<string, string | undefined> = process.env,
+): boolean => {
+  const value = env.SEED_OVERWRITE ?? ''
+  if (['1', 'true'].includes(value)) return true
+  if (['', '0', 'false'].includes(value)) return false
+  throw new Error(`SEED_OVERWRITE is ${JSON.stringify(value)}; use 1 to import again, or unset it.`)
+}
+
+export const OVERWRITE_NOTICE =
+  'SEED_OVERWRITE is on: importing everything again. What these files list goes back to their ' +
+  'values, over any edit made in the app, and what was deleted or renamed comes back.'
 
 export const describeSeedDataDir = ({ dir, source }: SeedDataDir): string =>
   `${dir} (from ${source})`
@@ -116,27 +136,21 @@ export const parseMembers = (raw: string, source: string): SeedMember[] => {
   })
 }
 
-export const loadMembers = (
-  dataDir: SeedDataDir,
-  env: Record<string, string | undefined> = process.env,
-  cwd: string = process.cwd(),
-): { members: SeedMember[]; file: string } => {
-  const file = env.SEED_MEMBERS_FILE
-    ? path.resolve(cwd, env.SEED_MEMBERS_FILE)
-    : path.join(dataDir.dir, 'members.json')
+export const loadMembers = ({ dir }: SeedDataDir): { members: SeedMember[]; file: string } => {
+  const file = path.join(dir, 'members.json')
   if (!existsSync(file)) {
     throw new Error(
       `No members file at ${file}. Copy seed-demo/members.json, list your household in ` +
-        `it, and put it there or point SEED_MEMBERS_FILE at it.`,
+        `it, and put it there.`,
     )
   }
   return { members: parseMembers(readFileSync(file, 'utf8'), file), file }
 }
 
 /**
- * What a seed:users rerun changes on an account that already exists: its name,
- * and its role when the members file names one. A member with no role keeps
- * the one the account has, so a rerun never demotes an admin.
+ * What SEED_OVERWRITE changes on an account that already exists: its name, and
+ * its role when the members file names one. A member with no role keeps
+ * the one the account has, so it never demotes an admin.
  */
 export const memberChanges = (
   current: { name?: string | null; role?: string | null },

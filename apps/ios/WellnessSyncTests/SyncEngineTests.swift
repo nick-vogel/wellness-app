@@ -15,8 +15,10 @@ struct SyncEngineTests {
     let client = FakeIngestClient()
     let cursors = InMemoryCursorStore()
     let dailyTotalsCursors: InMemoryDailyTotalsCursorStore
+    let accounts = InMemoryConnectedAccountStore()
     let status: InMemoryStatusStore
     let clock: FixedSyncClock
+    let joined = Signal()
     let engine: SyncEngine
 
     init(
@@ -39,8 +41,10 @@ struct SyncEngineTests {
             cursors: cursors,
             dailyTotalsCursors: dailyTotalsCursors,
             tokens: tokens,
+            accounts: accounts,
             status: status,
-            clock: clock
+            clock: clock,
+            onWait: { [joined] in joined.signal() }
         )
     }
 
@@ -76,12 +80,18 @@ struct SyncEngineTests {
 
     @Test func aSyncWithNothingNewPostsOneEmptyBatchAndRecordsItsTime() async {
         _ = await engine.sync()
+        let later = FakeIngestClient.syncedAt.addingTimeInterval(3600)
+        await client.reply { _ in
+            .success(IngestSummary(
+                syncedAt: later, received: 0, rejected: 0, dailyTotalsReceived: 0, dailyTotalsRejected: 0
+            ))
+        }
 
         let outcome = await engine.sync()
 
         #expect(await client.received.count == 2)
         #expect(await client.received.last?.weights.isEmpty == true)
-        #expect(status.load().lastSyncedAt == FakeIngestClient.syncedAt)
+        #expect(status.load().lastSyncedAt == later)
         guard case .synced(let counts) = outcome else { Issue.record("expected a sync, got \(outcome)"); return }
         #expect(counts.sent == 0)
         #expect(!counts.firstSync)
@@ -164,8 +174,9 @@ struct SyncEngineTests {
     @Test func aRejectedSampleMovesTheCursorAndCountsAsRefused() async {
         await client.reply { payload in
             .success(IngestSummary(
-                syncedAt: FakeIngestClient.syncedAt, received: payload.weights.count, created: 1,
-                updated: 0, unchanged: 0, deleted: 0, rejected: 1
+                syncedAt: FakeIngestClient.syncedAt,
+                received: payload.weights.count, rejected: 1,
+                dailyTotalsReceived: 0, dailyTotalsRejected: 0
             ))
         }
 
@@ -201,7 +212,7 @@ struct SyncEngineTests {
     @Test func withNoTokenNothingIsReadOrSentAndNoTokenIsPersistedWhileKeepingLastSyncedAt() async {
         let prior = SyncStatus(
             lastSyncedAt: FakeIngestClient.syncedAt,
-            lastOutcome: .synced(SyncCounts(sent: 1, created: 1, firstSync: false))
+            lastOutcome: .synced(SyncCounts(sent: 1, firstSync: false))
         )
         let harness = SyncEngineTests(tokens: InMemoryTokenStore(nil), status: InMemoryStatusStore(prior))
 
@@ -229,8 +240,8 @@ struct SyncEngineTests {
         #expect(harness.status.load().lastOutcome == .failed(.tokenUnreadable))
     }
 
-    @Test(arguments: [WeightSourceError.locked, .unreadable])
-    func aHealthReadErrorKeepsTheCursorAndRecordsIt(error: WeightSourceError) async {
+    @Test(arguments: [HealthSourceError.locked, .unreadable])
+    func aHealthReadErrorKeepsTheCursorAndRecordsIt(error: HealthSourceError) async {
         await source.failReads(with: error)
 
         let outcome = await engine.sync()
@@ -271,7 +282,6 @@ struct SyncEngineTests {
         #expect(harness.dailyTotalsCursors.load() == DailyTotalsCursors(activeEnergy: today, steps: today))
         guard case .synced(let counts) = outcome else { Issue.record("expected sync, got \(outcome)"); return }
         #expect(counts.daysSent == 1_150)
-        #expect(counts.daysCreated == 1_150)
     }
 
     @Test func aDailyTotalsFailureOnBatch2ResumesAtDay500WithoutResendingDays1To499() async {
@@ -331,54 +341,30 @@ struct SyncEngineTests {
         ])
     }
 
-    @Test func aNormalWakeNeverSendsADayBeforeTheWindowFirstDayAndKeepsTheFirstDayFullTotal() async {
-        let today = CalendarDay(year: 2026, month: 12, day: 24)
-        let days = Self.consecutiveDays(count: 10, endingOn: today)
-        let dayMinus8 = days[1] // 2026-12-16, one day before the 7-day lookback start (2026-12-17)
-        let windowFirstDay = days[2] // 2026-12-17
+    // Havana's clocks go from 00:00 to 01:00 on 2026-03-08, so seven days before
+    // that day's start is 01:00 on 2026-03-01, an hour into a normal day.
+    @Test func theOldestRecheckedDayIsSentOnADayWhoseClocksChangeAtMidnight() async throws {
+        let today = CalendarDay(year: 2026, month: 3, day: 8)
+        let havana = try #require(TimeZone(identifier: "America/Havana"))
+        let calendar = DailyTotalsWindow.calendar(for: havana)
+        let noon = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 12)))
+        let days = try (0..<10).reversed().map { offset in
+            let date = try #require(calendar.date(byAdding: .day, value: -offset, to: noon))
+            return DailyTotal(dayStart: calendar.startOfDay(for: date), activeEnergyKcal: 200, steps: 1_000)
+        }
         let harness = SyncEngineTests(
             samples: 0,
             dailyTotals: days,
-            dailyCursors: DailyTotalsCursors(activeEnergy: today, steps: today)
+            dailyCursors: DailyTotalsCursors(activeEnergy: today, steps: today),
+            clock: FixedSyncClock(date: noon, zone: havana)
         )
-        await harness.dailyTotalsSource.setPreWindowSpillover([
-            DailyTotal(dayStart: dayMinus8.dayStart, activeEnergyKcal: 12.5, steps: 40),
-        ])
 
         _ = await harness.engine.sync()
 
         let sent = await harness.client.sentDailyTotals
         #expect(sent.count == 8)
-        #expect(!sent.contains { $0.dayStart == IngestPayload.dayStart(dayMinus8.dayStart, in: harness.clock.timeZone()) })
         #expect(sent.first == IngestPayload.DailyTotalItem(
-            dayStart: IngestPayload.dayStart(windowFirstDay.dayStart, in: harness.clock.timeZone()),
-            activeEnergyKcal: windowFirstDay.activeEnergyKcal,
-            steps: windowFirstDay.steps
-        ))
-    }
-
-    @Test func aResumedChunkedSyncNeverSendsADayBeforeTheCheckpointDayAndKeepsTheFirstDayFullTotal() async {
-        let today = CalendarDay(year: 2026, month: 12, day: 24)
-        let allDays = Self.consecutiveDays(count: 1_150, endingOn: today)
-        let harness = SyncEngineTests(samples: 0, dailyTotals: allDays)
-        await harness.client.reply(FakeIngestClient.accept, FakeIngestClient.refuse(.server(status: 500)))
-
-        _ = await harness.engine.sync()
-        let firstRunCount = await harness.client.received.count
-        let dayBeforeCheckpoint = allDays[498]
-        let checkpointDay = allDays[499]
-        await harness.dailyTotalsSource.setPreWindowSpillover([
-            DailyTotal(dayStart: dayBeforeCheckpoint.dayStart, activeEnergyKcal: 9.0, steps: 15),
-        ])
-
-        _ = await harness.engine.sync()
-
-        let resumed = await harness.client.received.dropFirst(firstRunCount).flatMap(\.dailyTotals)
-        #expect(!resumed.contains { $0.dayStart == IngestPayload.dayStart(dayBeforeCheckpoint.dayStart, in: harness.clock.timeZone()) })
-        #expect(resumed.first == IngestPayload.DailyTotalItem(
-            dayStart: IngestPayload.dayStart(checkpointDay.dayStart, in: harness.clock.timeZone()),
-            activeEnergyKcal: checkpointDay.activeEnergyKcal,
-            steps: checkpointDay.steps
+            dayStart: "2026-03-01T00:00:00.000-05:00", activeEnergyKcal: 200, steps: 1_000
         ))
     }
 
@@ -508,38 +494,14 @@ struct SyncEngineTests {
         #expect(harness.dailyTotalsCursors.load() == DailyTotalsCursors(activeEnergy: today, steps: today))
     }
 
-    @Test func partlyRejectedSingleMetricBatchAdvancesOnlyThatMetricCursor() async {
-        let today = CalendarDay(year: 2026, month: 12, day: 24)
-        let days = Self.consecutiveDays(count: 20, endingOn: today)
-        let harness = SyncEngineTests(samples: 0, dailyTotals: days)
-        await harness.dailyTotalsSource.setReadable(activeEnergy: false, steps: true)
-        await harness.client.reply { payload in
-            .success(IngestSummary(
-                syncedAt: FakeIngestClient.syncedAt,
-                received: 0, created: 0, updated: 0, unchanged: 0, deleted: 0, rejected: 0,
-                dailyTotalsReceived: payload.dailyTotals.count,
-                dailyTotalsCreated: payload.dailyTotals.count - 1, dailyTotalsUpdated: 0,
-                dailyTotalsUnchanged: 0, dailyTotalsRejected: 1
-            ))
-        }
-
-        let outcome = await harness.engine.sync()
-
-        guard case .synced(let counts) = outcome else { Issue.record("expected sync, got \(outcome)"); return }
-        #expect(counts.daysRefused == 1)
-        #expect(harness.dailyTotalsCursors.load() == DailyTotalsCursors(activeEnergy: nil, steps: today))
-    }
-
     @Test func partlyRejectedDailyTotalsStillAdvanceTheDailyCursorAndCountRefused() async {
         let today = CalendarDay(year: 2026, month: 12, day: 24)
         let harness = SyncEngineTests(samples: 0, dailyTotals: Self.consecutiveDays(count: 2, endingOn: today))
         await harness.client.reply { payload in
             .success(IngestSummary(
                 syncedAt: FakeIngestClient.syncedAt,
-                received: 0, created: 0, updated: 0, unchanged: 0, deleted: 0, rejected: 0,
-                dailyTotalsReceived: payload.dailyTotals.count,
-                dailyTotalsCreated: 1, dailyTotalsUpdated: 0,
-                dailyTotalsUnchanged: 0, dailyTotalsRejected: 1
+                received: 0, rejected: 0,
+                dailyTotalsReceived: payload.dailyTotals.count, dailyTotalsRejected: 1
             ))
         }
 
@@ -551,14 +513,14 @@ struct SyncEngineTests {
         #expect(harness.dailyTotalsCursors.load() == DailyTotalsCursors(activeEnergy: today, steps: today))
     }
 
-    @Test func cancellingForBackgroundExpirationMidSendKeepsCursorsAndAllowsNextSync() async {
+    @Test func cancellingTheOnlyCallerMidSendKeepsCursorsAndAllowsNextSync() async {
         let today = CalendarDay(year: 2026, month: 12, day: 24)
         let harness = SyncEngineTests(samples: 2, dailyTotals: Self.consecutiveDays(count: 2, endingOn: today))
         await harness.client.holdNextSend()
 
         let first = Task { await harness.engine.sync() }
         await harness.client.waitUntilHeld()
-        await harness.engine.cancelForBackgroundExpiration()
+        first.cancel()
         let expiredOutcome = await first.value
 
         #expect(expiredOutcome == .failed(.ingest(.unreachable)))
@@ -573,39 +535,48 @@ struct SyncEngineTests {
         #expect(harness.dailyTotalsCursors.load() == DailyTotalsCursors(activeEnergy: today, steps: today))
     }
 
-    // The window is between a run ending and its first caller resuming, so it
-    // is hit by chance. Fifty tries make a miss on a broken engine unlikely,
-    // and a correct engine passes every one.
-    @Test func aSyncCalledOnceTheRunItJoinedHasEndedStartsAnotherRun() async throws {
-        for _ in 0..<50 {
-            let engine = SyncEngineTests()
-            await engine.client.holdNextSend()
-            let first = Task { await engine.engine.sync() }
-            let joinThenAgain = Task {
-                _ = await engine.engine.sync()
-                return await engine.engine.sync()
-            }
-            try await Task.sleep(for: .milliseconds(5))
-            await engine.client.release()
-            _ = await first.value
-            _ = await joinThenAgain.value
-
-            #expect(await engine.client.received.count == 2)
+    @Test func aFirstSyncCancelledBeforeItStartsReadsAndSendsNothing() async {
+        let cancelled = Signal()
+        let wake = Task {
+            await cancelled.wait()
+            return await engine.sync()
         }
+        wake.cancel()
+        cancelled.signal()
+
+        #expect(await wake.value == .failed(.ingest(.unreachable)))
+        #expect(await dailyTotalsSource.reads == 0)
+        #expect(await client.received.isEmpty)
+        #expect(status.load() == SyncStatus())
     }
 
-    @Test func twoOverlappingSyncsMakeOneRun() async throws {
+    @Test func aSyncCalledOnceTheRunItWaitedForHasEndedStartsAnotherRun() async {
         await client.holdNextSend()
         let first = Task { await engine.sync() }
-        let second = Task { await engine.sync() }
-        // Long enough for both calls to reach the engine while the first send
-        // is held. If the second started its own run, a second post would show.
-        try await Task.sleep(for: .milliseconds(200))
+        await client.waitUntilHeld()
+        let waitThenAgain = Task {
+            _ = await engine.sync()
+            return await engine.sync()
+        }
+        await joined.wait()
+        await client.release()
+        _ = await first.value
+        _ = await waitThenAgain.value
+
+        #expect(await client.received.count == 3)
+    }
+
+    @Test func syncsThatJoinOneRunShareOneMoreRun() async {
+        await client.holdNextSend()
+        let first = Task { await engine.sync() }
+        await client.waitUntilHeld()
+        let joiners = (0..<5).map { _ in Task { await engine.sync() } }
+        await joined.wait(for: joiners.count)
         await client.release()
 
-        let outcomes = [await first.value, await second.value]
+        _ = await first.value
+        for joiner in joiners { _ = await joiner.value }
 
-        #expect(await client.received.count == 1)
-        #expect(outcomes[0] == outcomes[1])
+        #expect(await client.received.count == 2)
     }
 }

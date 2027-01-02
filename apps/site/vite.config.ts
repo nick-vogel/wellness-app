@@ -6,21 +6,26 @@ import { nitro } from 'nitro/vite'
 
 // Every response is stamped with the git sha of the build that produced it;
 // CI's post-deploy sha-verify asserts the live origin returns github.sha, so
-// a silently-stale container fails the deploy loudly (become-u pattern).
+// a silently-stale container fails the deploy loudly.
 // BUILD_SHA must be in the environment of THIS build step - the routeRules
 // freeze at vite build time, before the runtime-only image copies .output.
 const buildSha = process.env.BUILD_SHA || 'dev'
 
+// Set by apps/cms/scripts/e2e-parts.mjs alone, which runs several dev servers in
+// this folder at once: a shared cache would be rewritten under the others.
+const e2eCache = process.env.E2E_PART ? `node_modules/.e2e/${process.env.E2E_PART}` : undefined
+
 const config = defineConfig(({ mode }) => {
   // Expose every var from apps/site/.env to process.env for SSR / server
   // routes (Vite only auto-exposes VITE_-prefixed vars to import.meta.env).
-  // Same pattern as become-u — PAYLOAD_URL rides this in dev.
+  // PAYLOAD_URL rides this in dev.
   const env = loadEnv(mode, process.cwd(), '')
   for (const key of Object.keys(env)) {
     if (process.env[key] === undefined) process.env[key] = env[key]
   }
 
   return {
+    ...(e2eCache ? { cacheDir: `${e2eCache}/vite` } : {}),
     // The cms origin the BROWSER bundle fetches in dev, from CMS_PORT (#29).
     // Vite only exposes VITE_-prefixed vars to import.meta.env, and the e2e
     // suite sets the port rather than the URL, so it is built here. Prod is
@@ -33,9 +38,9 @@ const config = defineConfig(({ mode }) => {
     resolve: { tsconfigPaths: true },
     plugins: [
       nitro({
+        ...(e2eCache ? { buildDir: `${e2eCache}/nitro` } : {}),
         // Traefik doesn't compress by default and nothing sits in front of
-        // this origin; pre-compress static assets at build time (become-u
-        // lesson).
+        // this origin; pre-compress static assets at build time.
         compressPublicAssets: { brotli: true, gzip: true },
         routeRules: {
           // no-store on pages: a private two-user app whose day state

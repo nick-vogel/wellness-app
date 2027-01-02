@@ -1,11 +1,11 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { Dinner, Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
 import { todayInHousehold } from '@/lib/day'
+import { callEndpoint } from './helpers/endpoint'
 
 // v2 AC 12, AC 16: the schema change itself.
 //
@@ -20,13 +20,14 @@ let alex: User
 let tacos: Dinner
 let oats: Food
 
-const getState = async (user: User) => {
-  const found = dailyEndpoints.find((e) => e.path === '/daily/state' && e.method === 'get')!
-  const req = await createLocalReq({ user }, payload)
-  ;(req as { query?: unknown }).query = {}
-  const res = await found.handler(req as PayloadRequest)
-  return (await res.json()) as { totals?: { planned?: Record<string, number> } }
-}
+const getState = async (user: User) =>
+  (
+    await callEndpoint<{ totals?: { planned?: Record<string, number> } }>(
+      '/daily/state',
+      'get',
+      user,
+    )
+  ).body
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })

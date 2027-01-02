@@ -52,7 +52,7 @@ struct IngestPayloadTests {
                 DailyTotal(dayStart: day1, activeEnergyKcal: 420.5, steps: 8412),
                 DailyTotal(dayStart: day2, activeEnergyKcal: nil, steps: 1200),
             ],
-            timeZone: ny.identifier
+            timeZone: ny
         )
 
         let body = try json(payload)
@@ -68,25 +68,10 @@ struct IngestPayloadTests {
         #expect(items[1]["steps"] as? Int == 1200)
     }
 
-    @Test func dailyTotalsFallBackToUTCWhenTimeZoneIsNilOrUnknown() throws {
-        let ny = try #require(TimeZone(identifier: "America/New_York"))
-        let cal = DailyTotalsWindow.calendar(for: ny)
-        let day = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 23)))
-        let item = DailyTotal(dayStart: day, activeEnergyKcal: 420.5, steps: 8412)
-
-        let missingZone = try #require(
-            try json(IngestPayload(samples: [], dailyTotals: [item], timeZone: nil))["dailyTotals"] as? [[String: Any]]
-        )
-        let unknownZone = try #require(
-            try json(IngestPayload(samples: [], dailyTotals: [item], timeZone: "Invalid/Zone"))["dailyTotals"] as? [[String: Any]]
-        )
-
-        #expect(missingZone.first?["dayStart"] as? String == "2026-12-23T05:00:00.000Z")
-        #expect(unknownZone.first?["dayStart"] as? String == "2026-12-23T05:00:00.000Z")
-    }
-
     @Test func timeZoneIsOmittedEvenIfSuppliedWhenDailyTotalsIsEmpty() throws {
-        let body = try json(IngestPayload(samples: [], dailyTotals: [], timeZone: "America/New_York"))
+        let ny = try #require(TimeZone(identifier: "America/New_York"))
+
+        let body = try json(IngestPayload(samples: [], dailyTotals: [], timeZone: ny))
 
         #expect(!body.keys.contains("timeZone"))
     }

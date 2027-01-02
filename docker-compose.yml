@@ -3,8 +3,10 @@
 # builds both images, applies the database migrations, seeds the household
 # named by SEED_DATA_DIR (the demo one by default) and serves on PUBLIC_URL.
 #
-# Postgres is also published on localhost:5433 with the user and password
-# below, which is where the cms test suites and local dev expect it.
+# Both published ports listen on 127.0.0.1 only, so nothing outside this machine
+# reaches them. Docker publishes a port with no address on every address, past a
+# firewall such as ufw, so keep the 127.0.0.1. Postgres is on localhost:5433,
+# with the user and password below, for local dev and the cms test suites.
 services:
   postgres:
     image: postgres:18
@@ -14,11 +16,13 @@ services:
       POSTGRES_PASSWORD: wellness
       POSTGRES_DB: wellness
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U wellness -d wellness"]
+      # Over TCP: the first start runs a temporary server on the socket alone,
+      # and a check on the socket passes against it, before Postgres is ready.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U wellness -d wellness"]
       interval: 2s
       timeout: 5s
       retries: 30
@@ -37,8 +41,10 @@ services:
       setup:
         condition: service_completed_successfully
 
-  # Runs once per `up`, then exits: migrations, then the seeds. Every seed
-  # skips or updates what is already there, so a second run changes nothing.
+  # Runs once per `up`, then exits: migrations, then the seeds. The seeds add
+  # what the SEED_DATA_DIR folder has not delivered before, and never overwrite,
+  # or bring back, anything edited or deleted in the app. "Your household" in
+  # the README says how to import a folder again on purpose.
   setup:
     build:
       context: .
@@ -82,6 +88,8 @@ services:
       PAYLOAD_URL: http://cms:3000
       PUBLIC_SITE_URL: ${PUBLIC_URL:-http://localhost:8080}
       APPLE_APP_ID: ${APPLE_APP_ID:-}
+      HOUSEHOLD_MEMBERS: ${HOUSEHOLD_MEMBERS:-}
+      HOUSEHOLD_OPERATOR: ${HOUSEHOLD_OPERATOR:-}
     depends_on:
       - cms
 
@@ -89,7 +97,7 @@ services:
     image: caddy:2
     restart: unless-stopped
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:

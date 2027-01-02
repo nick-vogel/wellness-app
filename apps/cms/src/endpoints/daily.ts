@@ -7,13 +7,17 @@ import {
   type PayloadRequest,
 } from 'payload'
 
-import type { CheckOff, Dinner, Food, MemberDay, User } from '@/payload-types'
-import { MEAL_SLOT_OPTIONS } from '../collections/CheckOffs'
+import type { CheckOff, Dinner, Food, MealDayTemplatesSelect, MemberDay, User } from '@/payload-types'
+import { MEAL_SLOT_OPTIONS } from '../lib/mealSlots'
 import type { SetMemberDayStamp } from '../collections/MemberDays'
 import { calorieLogRows, isCaloriesOnly } from '../lib/calorieLog'
-import { isDateString, todayInHousehold } from '../lib/day'
+import { todayInHousehold } from '../lib/day'
+import { householdTz } from '../lib/householdTz'
+import { idOf } from '../lib/idOf'
+import { lockRow, transactionDb } from '../lib/lockRow'
 import {
   comboPerUnit,
+  comparisonBasis,
   netCarbs,
   plainPerUnit,
   rowMacros,
@@ -22,7 +26,7 @@ import {
   type DayTotals,
   type MacroSet,
 } from '../lib/macros'
-import { isUnit, roundQty, supportsRealUnits, toQty } from '@wellness/units'
+import { isUnit, supportsRealUnits, toQty } from '@wellness/units'
 import { loadOwnWeightReadings } from '../lib/ownWeightReadings'
 import { proteinGuideGrams } from '../lib/proteinGuide'
 import { parseQuickEntryBody, recentQuickEntries, type Coverage } from '../lib/quickEntry'
@@ -32,23 +36,7 @@ import {
   type Allergen,
   type AllergenStatus,
 } from '../lib/openFoodFacts'
-
-const json = (data: unknown, status = 200) => Response.json(data, { status })
-
-const readBody = async (req: PayloadRequest): Promise<Record<string, unknown>> => {
-  try {
-    return ((await req.json?.()) ?? {}) as Record<string, unknown>
-  } catch {
-    return {}
-  }
-}
-
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
+import { json, orNull, readBody, writeError } from './shared'
 
 // One place that turns a request body into the stored `qty` (v2 AC 13, 15), so
 // /daily/add, /daily/swap and /daily/amount cannot drift apart on what
@@ -56,30 +44,19 @@ const idOf = (value: unknown): string | number | undefined => {
 // edge - the browser never converts, so there is no second implementation to
 // keep in step with lib/units.ts.
 //
-// `qty` stays the canonical serving multiplier. Passing BOTH qty and amount is
-// an error rather than a silent precedence rule: a caller that sends both does
-// not know what it wants, and guessing would write one of two different numbers.
+// `qty` stays the canonical serving multiplier, in storage only. A body that
+// carries one is refused, never ignored: ignoring it would write another amount
+// than the caller asked for.
 type QtyResolution = { qty: number } | { error: string; status: number }
 
 const resolveQty = (
   body: Record<string, unknown>,
   food: Pick<Food, 'gramsPerServing'>,
-  fallback?: number,
 ): QtyResolution => {
-  const hasQty = body.qty !== undefined && body.qty !== null
-  const hasAmount = body.amount !== undefined && body.amount !== null
-
-  if (hasQty && hasAmount) {
-    return { error: 'Send either qty or { amount, unit }, not both.', status: 400 }
+  if (body.qty != null) {
+    return { error: 'Send { amount, unit }, not qty.', status: 400 }
   }
-
-  if (!hasAmount) {
-    const qty = Number(hasQty ? body.qty : fallback)
-    if (!Number.isFinite(qty) || qty <= 0) {
-      return { error: 'qty must be a positive number.', status: 400 }
-    }
-    return { qty: roundQty(qty) }
-  }
+  if (body.amount == null) return { qty: 1 }
 
   const unit = body.unit
   if (!isUnit(unit)) {
@@ -101,41 +78,39 @@ const resolveQty = (
     }
   }
 
-  try {
-    return { qty: toQty(amount, unit, food.gramsPerServing) }
-  } catch (error) {
-    return { error: (error as Error).message, status: 400 }
-  }
+  return { qty: toQty(amount, unit, food.gramsPerServing) }
 }
 
 type GateAnswer = 'yes' | 'no' | null
 
-// ---------------------------------------------------------------------------
-// Shared lookups (every call threads req: user-scoped, and inside the
-// regeneration transaction the shared transactionID keeps them atomic).
-// ---------------------------------------------------------------------------
-
-const householdTz = async (req: PayloadRequest): Promise<string> => {
-  const settings = await req.payload.findGlobal({
-    slug: 'household-settings',
-    depth: 0,
-    req,
-    overrideAccess: false,
-  })
-  return settings.timezone ?? 'America/New_York'
-}
+// Every lookup in this file passes `overrideAccess: false`, so it reads as the
+// member, and `req`, so it joins the caller's transaction when one is open. A
+// find passes `pagination: false`, which keeps its limit and skips the second
+// query that counts every match: nothing here reads a total.
 
 const findGatingFood = async (req: PayloadRequest): Promise<Food | null> => {
   const found = await req.payload.find({
     collection: 'foods',
     where: { isGatingFood: { equals: true } },
     limit: 1,
+    pagination: false,
     depth: 0,
     req,
     overrideAccess: false,
   })
   return found.docs[0] ?? null
 }
+
+const findFood = (req: PayloadRequest, id: unknown): Promise<Food | null> =>
+  orNull(
+    req.payload.findByID({
+      collection: 'foods',
+      id: id as Food['id'],
+      depth: 0,
+      req,
+      overrideAccess: false,
+    }),
+  )
 
 // The CALLER's day record. Answers are per member (the 2026-07-10 lesson:
 // the gate is what YOU ate, and the household does not always share one
@@ -147,6 +122,7 @@ const findMyDay = async (req: PayloadRequest, date: string): Promise<MemberDay |
       and: [{ member: { equals: req.user!.id } }, { date: { equals: date } }],
     },
     limit: 1,
+    pagination: false,
     depth: 0,
     req,
     overrideAccess: false,
@@ -164,6 +140,7 @@ const findOtherDay = async (req: PayloadRequest, date: string): Promise<MemberDa
       and: [{ member: { not_equals: req.user!.id } }, { date: { equals: date } }],
     },
     limit: 1,
+    pagination: false,
     depth: 0,
     req,
     overrideAccess: false,
@@ -179,6 +156,7 @@ const memberRows = async (req: PayloadRequest, date: string): Promise<CheckOff[]
     },
     sort: 'mealSlot',
     limit: 200,
+    pagination: false,
     depth: 0,
     req,
     overrideAccess: false,
@@ -201,6 +179,7 @@ const perUnitByFoodId = async (
     where: { id: { in: foodIds } },
     depth: 0,
     limit: foodIds.length,
+    pagination: false,
     req,
     overrideAccess: false,
   })
@@ -220,6 +199,7 @@ const perUnitByFoodId = async (
         where: { id: { in: [...componentIds] } },
         depth: 0,
         limit: componentIds.size,
+        pagination: false,
         req,
         overrideAccess: false,
       })
@@ -254,12 +234,8 @@ const foodAllergens = (food: Pick<Food, 'allergens'> | undefined): Record<Allerg
  * this row only, and the shared combo definition is untouched. The stored combo
  * therefore describes a dish this row is no longer serving, so its allergens are
  * rolled up from the OVERRIDE's components instead - exactly as `perUnit` is,
- * a few lines below.
- *
- * Getting this wrong would be the app's signature failure: swap the wheat bread
- * out of a combo for today and the row would still read "contains gluten"
- * (merely annoying), or swap it IN and the row would keep saying nothing
- * (not annoying at all).
+ * a few lines below. Otherwise wheat bread swapped INTO a combo for today would
+ * show no gluten.
  */
 const rowAllergens = (
   overrideComponents: { food?: unknown }[],
@@ -273,16 +249,9 @@ const rowAllergens = (
       allergen,
       // An unresolved component counts as `unknown`, never skipped, for the same
       // reason as the combo hook: dropping it lets the row report `absent` off
-      // whichever components happened to resolve.
-      //
-      // DEFENSIVE, and known to be. Mutation testing flagged this branch as
-      // untested; the chase found guards rather than a gap. An override may not
-      // contain a combo, and a food referenced by an override may not be
-      // deleted, so every component id resolves. Both guards are already pinned
-      // by daily-combo-override.int.spec.ts ("rejects an override on a non-combo
-      // row and a combo inside an override" and "rejects deleting a food
-      // referenced only by a day-of override"). It stays because it costs
-      // nothing and fails in the safe direction.
+      // whichever components happened to resolve. Two guards make it
+      // unreachable today, both pinned by daily-combo-override.int.spec.ts: an
+      // override may not contain a combo, and a food one uses may not be deleted.
       worstAllergenStatus(foods.map((food) => food?.allergens?.[allergen] ?? 'unknown')),
     ]),
   ) as Record<Allergen, AllergenStatus>
@@ -342,18 +311,14 @@ export type RowView = FoodRowView | QuickRowView
  */
 export type MacroCoverage = { consumed: Coverage; planned: Coverage }
 
-/**
- * The day's totals, carrying both bases (v2 Phase 1). The flat macro keys keep
- * their v1 meaning - the PLANNED day, every row whether eaten or not - so
- * existing callers and assertions are untouched; `consumed` (checked rows only)
- * and `planned` (an explicit alias of the flat keys) hang off it as siblings.
- */
-export type DayTotalsByBasis = DayTotals & { consumed: DayTotals; planned: DayTotals }
+/** `consumed` sums the checked rows, `planned` every row, eaten or not. */
+export type DayTotalsByBasis = { consumed: DayTotals; planned: DayTotals }
 
 const isQuickRow = (row: CheckOff): row is CheckOff & { quickCalories: number } =>
   row.quickCalories != null
 
-const buildRowViews = async (
+/** One view for each row, in the order given. */
+export const buildRowViews = async (
   req: PayloadRequest,
   rows: CheckOff[],
 ): Promise<{ rows: RowView[]; totals: DayTotalsByBasis; macroCoverage: MacroCoverage }> => {
@@ -381,6 +346,7 @@ const buildRowViews = async (
         where: { id: { in: [...overrideComponentIds] } },
         depth: 0,
         limit: overrideComponentIds.size,
+        pagination: false,
         req,
         overrideAccess: false,
       })
@@ -466,7 +432,7 @@ const buildRowViews = async (
   }
   const planned = sumDay(totalRows)
   const consumed = sumDay(consumedRows)
-  return { rows: views, totals: { ...planned, consumed, planned }, macroCoverage }
+  return { rows: views, totals: { consumed, planned }, macroCoverage }
 }
 
 /**
@@ -477,31 +443,21 @@ const buildRowViews = async (
  * 404 rather than a leaked update error.
  */
 const findOwnRow = async (req: PayloadRequest, rowId: unknown): Promise<CheckOff | null> => {
-  let row: CheckOff
-  try {
-    row = await req.payload.findByID({
+  const row = await orNull(
+    req.payload.findByID({
       collection: 'check-offs',
       id: rowId as CheckOff['id'],
       depth: 0,
       req,
       overrideAccess: false,
-    })
-  } catch {
-    return null
-  }
-  return String(idOf(row.member)) === String(req.user!.id) ? row : null
+    }),
+  )
+  return row && String(idOf(row.member)) === String(req.user!.id) ? row : null
 }
 
-const TARGET_KEYS = ['calories', 'protein', 'carbs', 'fat'] as const
+const NO_SUCH_ROW = 'No such row.'
 
-/**
- * The `carbs` target is a NET-carb target (Alex, 2026-07-16): the daily view
- * shows net carbs and the plan is built to a net number, so both comparisons
- * read `netCarbs` for the carbs key. Comparing raw carbs here put a gross
- * delta under a net figure (target 206, plan 204 net, "over by 66").
- */
-const comparisonBasis = (totals: DayTotals, key: (typeof TARGET_KEYS)[number]): number =>
-  key === 'carbs' ? totals.netCarbs : totals[key]
+const TARGET_KEYS = ['calories', 'protein', 'carbs', 'fat'] as const
 
 /**
  * The two target comparisons. They point in OPPOSITE directions on purpose, so
@@ -550,12 +506,21 @@ const proteinGuide = async (
   return proteinGuideGrams(summarizeWeightReadings(readings, timezone, now))
 }
 
-// ---------------------------------------------------------------------------
-// Regeneration (per-viewer, pull-based; AC 11 semantics carried from v1).
-// Single-writer now: only the caller ever writes their member-day, so the
-// mutex below guards against the caller's OWN concurrent requests (two
-// devices, double-fired GETs), not the other member.
-// ---------------------------------------------------------------------------
+const findMySteps = async (req: PayloadRequest, date: string): Promise<number | null> => {
+  const found = await req.payload.find({
+    collection: 'daily-health-totals',
+    where: {
+      and: [{ member: { equals: req.user!.id } }, { date: { equals: date } }],
+    },
+    limit: 1,
+    pagination: false,
+    depth: 0,
+    req,
+    overrideAccess: false,
+  })
+  const steps = found.docs[0]?.steps
+  return typeof steps === 'number' && Number.isFinite(steps) ? steps : null
+}
 
 const identityKey = (mealSlot: unknown, foodId: unknown) => `${mealSlot}::${String(foodId)}`
 
@@ -563,24 +528,13 @@ const identityKey = (mealSlot: unknown, foodId: unknown) => `${mealSlot}::${Stri
  * FOR UPDATE mutex on the caller's member-day row. Regeneration takes it
  * inside its transaction BEFORE reading originalDoc state, so two concurrent
  * state GETs from the same member serialize: the second re-checks staleness
- * under the lock and finds the first already stamped.
+ * under the lock and finds the first already stamped. An answer, an add, a
+ * quick entry and a reset take the same lock. Only the caller writes their
+ * member-day, so it guards against their OWN second device or double-fired GET.
  * Exported for the concurrency regression test.
  */
-export const lockMemberDayRow = async (
-  req: PayloadRequest,
-  dayId: MemberDay['id'],
-): Promise<void> => {
-  const db = (
-    req.payload.db as unknown as {
-      sessions?: Record<string, { db: { execute: (q: unknown) => Promise<unknown> } }>
-    }
-  ).sessions?.[String(await req.transactionID)]?.db
-  if (!db) {
-    // The lock is load-bearing; never fall through to an unlocked write.
-    throw new Error('member-day lock: no transaction session for FOR UPDATE')
-  }
-  await db.execute(sql`select id from member_days where id = ${dayId} for update`)
-}
+export const lockMemberDayRow = (req: PayloadRequest, dayId: MemberDay['id']): Promise<boolean> =>
+  lockRow(req, 'member_days', dayId)
 
 const isStale = (day: MemberDay, gateRelevant: boolean): boolean => {
   const stamp = day.generatedFor
@@ -596,20 +550,52 @@ const isStale = (day: MemberDay, gateRelevant: boolean): boolean => {
 const answersComplete = (day: MemberDay | null, gateRelevant: boolean): boolean =>
   Boolean(day?.dinner && (!gateRelevant || day?.gateAnswer))
 
+// Regeneration and the noTemplate marker both read this, so the page cannot say
+// "no template" for a day that was generated from one. The marker only needs to
+// know that one exists, so it selects the title and the rows stay unread.
+const findMyTemplate = async <TSelect extends MealDayTemplatesSelect>(
+  req: PayloadRequest,
+  day: MemberDay,
+  gateRelevant: boolean,
+  select?: TSelect,
+) => {
+  const found = await req.payload.find({
+    collection: 'meal-day-templates',
+    where: {
+      and: [
+        { member: { equals: req.user!.id } },
+        { dinner: { equals: idOf(day.dinner) } },
+        { withGate: { equals: gateRelevant && day.gateAnswer === 'yes' } },
+      ],
+    },
+    select,
+    limit: 1,
+    pagination: false,
+    depth: 0,
+    req,
+    overrideAccess: false,
+  })
+  return found.docs[0] ?? null
+}
+
 /**
  * Regenerates the CALLING member's rows for the given day when their stamp
  * is stale. Manual transaction: initTransaction + FOR UPDATE on the caller's
  * own member-day row, staleness re-checked under the lock, AC 11
  * delete/insert semantics, stamp written via req.context.setMemberDayStamp.
+ *
+ * Answers whether it took the lock. The caller's `day` is then out of date even
+ * when nothing was regenerated here: the stamp was fresh because another device
+ * wrote it, and that device may have changed the answers too.
  */
 const regenerateIfStale = async (
   req: PayloadRequest,
   day: MemberDay,
   gatingFood: Food | null,
-): Promise<void> => {
+): Promise<boolean> => {
   const gateRelevant = Boolean(gatingFood)
-  if (!answersComplete(day, gateRelevant)) return
-  if (!isStale(day, gateRelevant)) return
+  if (!answersComplete(day, gateRelevant)) return false
+  if (!isStale(day, gateRelevant)) return false
 
   await initTransaction(req)
   try {
@@ -624,24 +610,10 @@ const regenerateIfStale = async (
     })
     if (!isStale(lockedDay, gateRelevant)) {
       await commitTransaction(req)
-      return
+      return true
     }
 
-    const withGate = gateRelevant ? lockedDay.gateAnswer === 'yes' : false
-    const template = await req.payload.find({
-      collection: 'meal-day-templates',
-      where: {
-        and: [
-          { member: { equals: req.user!.id } },
-          { dinner: { equals: idOf(lockedDay.dinner) } },
-          { withGate: { equals: withGate } },
-        ],
-      },
-      limit: 1,
-      depth: 0,
-      req,
-      overrideAccess: false,
-    })
+    const template = await findMyTemplate(req, lockedDay, gateRelevant)
     // Missing template -> incoming list is empty: unchecked rows are cleared,
     // checked rows survive and keep counting; the state response carries the
     // noTemplate marker.
@@ -651,7 +623,7 @@ const regenerateIfStale = async (
     // merge into one generated row with the quantities summed - same macros,
     // one checkbox.
     const incoming = [
-      ...(template.docs[0]?.rows ?? [])
+      ...(template?.rows ?? [])
         .reduce((merged, item) => {
           const foodId = idOf(item.food)
           if (foodId === undefined || !item.mealSlot) return merged
@@ -735,15 +707,12 @@ const regenerateIfStale = async (
     }
 
     await commitTransaction(req)
+    return true
   } catch (error) {
     await killTransaction(req)
     throw error
   }
 }
-
-// ---------------------------------------------------------------------------
-// Endpoints
-// ---------------------------------------------------------------------------
 
 export const dailyEndpoints: Endpoint[] = [
   {
@@ -830,11 +799,7 @@ export const dailyEndpoints: Endpoint[] = [
       if (!req.user) return json({ error: 'Sign in required.' }, 401)
 
       const tz = await householdTz(req)
-      const dateParam = req.query?.date
-      if (dateParam !== undefined && !isDateString(dateParam)) {
-        return json({ error: 'date must be YYYY-MM-DD.' }, 400)
-      }
-      const date = (dateParam as string | undefined) ?? todayInHousehold(tz)
+      const date = todayInHousehold(tz)
 
       const gatingFood = await findGatingFood(req)
       let day = await findMyDay(req, date)
@@ -843,11 +808,9 @@ export const dailyEndpoints: Endpoint[] = [
       // shows only checked rows in the order added: unchecked plan rows stay
       // stored and come back on a switch to macros. The filter is here, not in
       // the site, because every total is computed from the returned rows.
-      const caloriesOnly = isCaloriesOnly(req.user as unknown as User)
+      const caloriesOnly = isCaloriesOnly(req.user)
 
-      if (day && !caloriesOnly) {
-        await regenerateIfStale(req, day, gatingFood)
-        // Re-read: regeneration may have stamped.
+      if (day && !caloriesOnly && (await regenerateIfStale(req, day, gatingFood))) {
         day = await findMyDay(req, date)
       }
 
@@ -855,7 +818,7 @@ export const dailyEndpoints: Endpoint[] = [
       const rows = caloriesOnly ? calorieLogRows(stored) : stored
       const { rows: rowViews, totals, macroCoverage } = await buildRowViews(req, rows)
       const { targets, deltas, remaining } = targetsAndDeltas(
-        req.user as unknown as User,
+        req.user,
         totals.planned,
         totals.consumed,
       )
@@ -911,28 +874,19 @@ export const dailyEndpoints: Endpoint[] = [
       // incoming list).
       let noTemplate: { dinner: string; gateAnswer: GateAnswer } | null = null
       if (!caloriesOnly && day && answersComplete(day, gateRelevant)) {
-        const withGate = gateRelevant ? day.gateAnswer === 'yes' : false
-        const template = await req.payload.find({
-          collection: 'meal-day-templates',
-          where: {
-            and: [
-              { member: { equals: req.user.id } },
-              { dinner: { equals: idOf(day.dinner) } },
-              { withGate: { equals: withGate } },
-            ],
-          },
-          limit: 1,
-          depth: 0,
-          req,
-          overrideAccess: false,
-        })
-        if (template.docs.length === 0) {
+        const template = await findMyTemplate(req, day, gateRelevant, { title: true })
+        if (!template) {
           noTemplate = {
             dinner: dinnerDoc?.name ?? 'Unknown dinner',
             gateAnswer: gateRelevant ? ((day.gateAnswer ?? null) as GateAnswer) : null,
           }
         }
       }
+
+      const [proteinGuideGrams, steps] = await Promise.all([
+        proteinGuide(req, req.user, tz),
+        findMySteps(req, date),
+      ])
 
       return json({
         date,
@@ -955,7 +909,8 @@ export const dailyEndpoints: Endpoint[] = [
         targets,
         deltas,
         remaining,
-        proteinGuideGrams: await proteinGuide(req, req.user as unknown as User, tz),
+        proteinGuideGrams,
+        steps,
       })
     },
   },
@@ -981,19 +936,8 @@ export const dailyEndpoints: Endpoint[] = [
     handler: async (req) => {
       if (!req.user) return json({ error: 'Sign in required.' }, 401)
 
-      const id = req.routeParams?.id
-      let food: Food
-      try {
-        food = await req.payload.findByID({
-          collection: 'foods',
-          id: id as Food['id'],
-          depth: 0,
-          req,
-          overrideAccess: false,
-        })
-      } catch {
-        return json({ error: 'No such food.' }, 404)
-      }
+      const food = await findFood(req, req.routeParams?.id)
+      if (!food) return json({ error: 'No such food.' }, 404)
 
       if (!food.isCombo) {
         // Not an error: an explicit state the UI renders, never a blank page.
@@ -1004,30 +948,24 @@ export const dailyEndpoints: Endpoint[] = [
       const rowId = (req.query as { rowId?: string } | undefined)?.rowId
       let override: NonNullable<CheckOff['comboOverride']> = []
       if (rowId) {
-        try {
-          const row = await req.payload.findByID({
+        // A bad rowId falls back to the shared definition rather than 404ing
+        // the whole page.
+        const row = await orNull(
+          req.payload.findByID({
             collection: 'check-offs',
             id: Number(rowId) as CheckOff['id'],
             depth: 0,
             req,
             overrideAccess: false,
-          })
-          if (String(idOf(row.food)) === String(food.id)) {
-            override = row.comboOverride ?? []
-          }
-        } catch {
-          // A bad rowId falls back to the shared definition rather than 404ing
-          // the whole page.
+          }),
+        )
+        if (row && String(idOf(row.food)) === String(food.id)) {
+          override = row.comboOverride ?? []
         }
       }
 
       const overridden = override.length > 0
-      const source = overridden
-        ? override.map((component) => ({ food: component.food, qty: component.qty ?? 0 }))
-        : (food.components ?? []).map((component) => ({
-            food: component.food,
-            qty: component.qty ?? 0,
-          }))
+      const source = overridden ? override : (food.components ?? [])
 
       const componentIds = source.flatMap((component) => {
         const componentId = idOf(component.food)
@@ -1035,36 +973,23 @@ export const dailyEndpoints: Endpoint[] = [
       })
       const byId = await perUnitByFoodId(req, [...new Set(componentIds)])
 
-      const components = source.flatMap((component) => {
-        const entry = byId.get(String(idOf(component.food)))
-        if (!entry || entry.food.isCombo) return []
-        const qty = component.qty ?? 0
-        return [
-          {
-            food: { id: entry.food.id, name: entry.food.name },
-            qty,
-            // The contribution: five additive macros, NO netCarbs.
-            macros: rowMacros(entry.perUnit, qty),
-          },
-        ]
+      const resolved = source.flatMap(({ food: component, qty }) => {
+        const entry = byId.get(String(idOf(component)))
+        return entry && !entry.food.isCombo ? [{ ...entry, qty }] : []
       })
-
-      const perUnit = comboPerUnit(
-        food,
-        source.flatMap((component) => {
-          const entry = byId.get(String(idOf(component.food)))
-          return entry && !entry.food.isCombo
-            ? [{ food: entry.food, qty: component.qty ?? 0 }]
-            : []
-        }),
-      )
+      const perUnit = comboPerUnit(food, resolved)
 
       return json({
         id: food.id,
         name: food.name,
         isCombo: true,
         overridden,
-        components,
+        // Each contribution is the five additive macros, NO netCarbs.
+        components: resolved.map((component) => ({
+          food: { id: component.food.id, name: component.food.name },
+          qty: component.qty,
+          macros: rowMacros(component.perUnit, component.qty),
+        })),
         // Floored ONCE, on the aggregate. Never the sum of per-component values.
         perUnit: { ...perUnit, netCarbs: netCarbs(perUnit) },
       })
@@ -1113,10 +1038,14 @@ export const dailyEndpoints: Endpoint[] = [
       const byId = await perUnitByFoodId(req, [...new Set(ids)])
       // The food's name rides along for label consumers (the admin's array row
       // labels, the add picker's macro lines). Every summing consumer iterates
-      // the fixed MACRO_KEYS, so the extra key is inert to the math.
+      // the fixed MACRO_KEYS, so the extra keys are inert to the math. `isCombo`
+      // is for the combo editor, which leaves a nested combo out of its figures.
       return json(
         Object.fromEntries(
-          [...byId].map(([id, entry]) => [id, { ...entry.perUnit, name: entry.food.name }]),
+          [...byId].map(([id, { food, perUnit }]) => [
+            id,
+            { ...perUnit, name: food.name, isCombo: Boolean(food.isCombo) },
+          ]),
         ),
       )
     },
@@ -1152,7 +1081,7 @@ export const dailyEndpoints: Endpoint[] = [
       if (!req.user) return json({ error: 'Sign in required.' }, 401)
       const body = await readBody(req)
       const { mealSlot, foodId } = body as { mealSlot?: unknown; foodId?: unknown }
-      const caloriesOnly = isCaloriesOnly(req.user as unknown as User)
+      const caloriesOnly = isCaloriesOnly(req.user)
 
       if (foodId == null) return json({ error: 'foodId is required.' }, 400)
       // MEAL_SLOT_OPTIONS is a Payload select list of { label, value }.
@@ -1162,23 +1091,11 @@ export const dailyEndpoints: Endpoint[] = [
         return json({ error: 'mealSlot must be one of 1 to 6.' }, 400)
       }
 
-      let food: Food
-      try {
-        food = await req.payload.findByID({
-          collection: 'foods',
-          id: foodId as Food['id'],
-          depth: 0,
-          req,
-          overrideAccess: false,
-        })
-      } catch {
-        return json({ error: 'No such food.' }, 404)
-      }
+      const food = await findFood(req, foodId)
+      if (!food) return json({ error: 'No such food.' }, 404)
 
-      // v2 AC 13: an OPTIONAL { amount, unit }. Omitting it keeps today's
-      // behavior byte-for-byte (qty, defaulting to 1), so phase 2's shipped
-      // caller and its tests are untouched.
-      const resolved = resolveQty(body, food, 1)
+      // v2 AC 13: an OPTIONAL { amount, unit }. Omitting it adds one serving.
+      const resolved = resolveQty(body, food)
       if ('error' in resolved) return json({ error: resolved.error }, resolved.status)
       const qty = resolved.qty
 
@@ -1193,8 +1110,7 @@ export const dailyEndpoints: Endpoint[] = [
         // member-day lock. Without taking that same lock, an add can commit
         // between regeneration's DELETE (which cannot see the uncommitted row
         // under READ COMMITTED) and its re-create, whose duplicate guard then
-        // throws and 500s the daily view. Every other writer in this file takes
-        // the lock first; so does this one.
+        // throws and 500s the daily view.
         const day = await findMyDay(req, date)
         if (day) await lockMemberDayRow(req, day.id)
 
@@ -1217,15 +1133,7 @@ export const dailyEndpoints: Endpoint[] = [
           return json({ id: row.id })
         }
 
-        const db = (
-          req.payload.db as unknown as {
-            sessions?: Record<string, { db: { execute: (q: unknown) => Promise<unknown> } }>
-          }
-        ).sessions?.[String(await req.transactionID)]?.db
-        if (!db) {
-          // The upsert is load-bearing; never fall through to a non-atomic path.
-          throw new Error('daily/add: no transaction session for the upsert')
-        }
+        const db = await transactionDb(req, 'daily/add')
 
         // The conflict target is the real unique index
         // member_date_mealSlot_food_idx on (member_id, date, meal_slot, food_id).
@@ -1244,7 +1152,7 @@ export const dailyEndpoints: Endpoint[] = [
         return json({ id })
       } catch (error) {
         await killTransaction(req)
-        return json({ error: (error as Error).message || 'Add failed.' }, 500)
+        return writeError(req, error, { failed: 'Could not add the item. Try again.' })
       }
     },
   },
@@ -1274,7 +1182,7 @@ export const dailyEndpoints: Endpoint[] = [
       }
 
       const owned = await findOwnRow(req, rowId)
-      if (!owned) return json({ error: 'No such row.' }, 404)
+      if (!owned) return json({ error: NO_SUCH_ROW }, 404)
       // The invariant hook would refuse a row with both a food and a calorie
       // number too; this says what to do instead.
       if (owned.quickCalories != null) {
@@ -1282,22 +1190,11 @@ export const dailyEndpoints: Endpoint[] = [
       }
 
       // The food must exist (and be readable by the member).
-      let food: Food
-      try {
-        food = await req.payload.findByID({
-          collection: 'foods',
-          id: foodId as Food['id'],
-          depth: 0,
-          req,
-          overrideAccess: false,
-        })
-      } catch {
-        return json({ error: 'No such food.' }, 404)
-      }
+      const food = await findFood(req, foodId)
+      if (!food) return json({ error: 'No such food.' }, 404)
 
       // v2 AC 13: a swap MAY also set the amount, in the NEW food's units. With
-      // no amount the swap preserves the row's qty exactly as it always has, so
-      // every existing caller and test is unaffected.
+      // no amount the row keeps its qty.
       const hasAmount = body.amount !== undefined && body.amount !== null
       let qty: number | undefined
       if (hasAmount) {
@@ -1316,7 +1213,7 @@ export const dailyEndpoints: Endpoint[] = [
             food: foodId as Food['id'],
             comboOverride: [],
             ...(qty === undefined ? {} : { qty }),
-            ...(isCaloriesOnly(req.user as unknown as User) ? { mealSlot: null } : {}),
+            ...(isCaloriesOnly(req.user) ? { mealSlot: null } : {}),
           },
           depth: 0,
           req,
@@ -1324,29 +1221,17 @@ export const dailyEndpoints: Endpoint[] = [
         })
         return json({ row })
       } catch (error) {
-        const status = (error as { status?: number }).status
-        // A row removed since the read above is a 404 from the own-only query
-        // access; a duplicate (member, date, mealSlot, food) identity is a 400
-        // from the compound-uniqueness hook.
-        return json(
-          { error: (error as Error).message || 'Swap failed.' },
-          status === 400 ? 400 : 404,
-        )
+        // A duplicate (member, date, mealSlot, food) identity is a 400 from the
+        // compound-uniqueness hook.
+        return writeError(req, error, {
+          failed: 'Could not swap the item. Try again.',
+          gone: NO_SUCH_ROW,
+        })
       }
     },
   },
   {
-    // Change the amount on one of MY rows (v2 AC 22, AC 23). This did not exist:
-    // a row took its quantity from the template and nothing could change it, so
-    // real-unit entry had no home on the daily view.
-    //
-    // Goes through req.payload.update, NOT raw SQL. /daily/add's raw path exists
-    // only because a concurrent identity-based UPSERT cannot be made atomic any
-    // other way under READ COMMITTED; an amount edit is a single id-based UPDATE
-    // with no such race. Going through the Local API inherits check-offs'
-    // own-only update access AND the member pin for free, rather than
-    // hand-rolling both - which is exactly the mistake the raw path has to be
-    // careful about.
+    // Change the amount on one of MY rows (v2 AC 22, AC 23).
     //
     // Ephemeral, like a swap: the day template and the combo definition are
     // untouched, and the row follows v1 AC 11 under a later answer change
@@ -1364,7 +1249,7 @@ export const dailyEndpoints: Endpoint[] = [
       }
 
       const row = await findOwnRow(req, rowId)
-      if (!row) return json({ error: 'No such row.' }, 404)
+      if (!row) return json({ error: NO_SUCH_ROW }, 404)
       if (row.quickCalories != null) {
         return json({ error: 'A quick entry has no amount. Change its calories instead.' }, 400)
       }
@@ -1379,19 +1264,8 @@ export const dailyEndpoints: Endpoint[] = [
         return json({ error: 'You can only change an amount on today.' }, 400)
       }
 
-      const foodId = idOf(row.food)
-      let food: Food
-      try {
-        food = await req.payload.findByID({
-          collection: 'foods',
-          id: foodId as Food['id'],
-          depth: 0,
-          req,
-          overrideAccess: false,
-        })
-      } catch {
-        return json({ error: 'No such food.' }, 404)
-      }
+      const food = await findFood(req, idOf(row.food))
+      if (!food) return json({ error: 'No such food.' }, 404)
 
       const resolved = resolveQty(body, food)
       if ('error' in resolved) return json({ error: resolved.error }, resolved.status)
@@ -1400,9 +1274,6 @@ export const dailyEndpoints: Endpoint[] = [
         const updated = await req.payload.update({
           collection: 'check-offs',
           id: rowId as CheckOff['id'],
-          // ONLY qty. The food, the checked state, the combo override and the
-          // generation stamp all stay exactly as they were: this is an amount
-          // edit, not a re-plan.
           data: { qty: resolved.qty },
           depth: 0,
           req,
@@ -1410,11 +1281,10 @@ export const dailyEndpoints: Endpoint[] = [
         })
         return json({ row: updated })
       } catch (error) {
-        const status = (error as { status?: number }).status
-        return json(
-          { error: (error as Error).message || 'Amount edit failed.' },
-          status === 400 ? 400 : 404,
-        )
+        return writeError(req, error, {
+          failed: 'Could not change the amount. Try again.',
+          gone: NO_SUCH_ROW,
+        })
       }
     },
   },
@@ -1429,7 +1299,7 @@ export const dailyEndpoints: Endpoint[] = [
     handler: async (req) => {
       if (!req.user) return json({ error: 'Sign in required.' }, 401)
       const body = await readBody(req)
-      const caloriesOnly = isCaloriesOnly(req.user as unknown as User)
+      const caloriesOnly = isCaloriesOnly(req.user)
 
       const parsed = parseQuickEntryBody(body)
       if ('error' in parsed) return json({ error: parsed.error }, 400)
@@ -1465,11 +1335,7 @@ export const dailyEndpoints: Endpoint[] = [
         return json({ id: row.id })
       } catch (error) {
         await killTransaction(req)
-        const status = (error as { status?: number }).status
-        return json(
-          { error: (error as Error).message || 'Quick entry failed.' },
-          status === 400 ? 400 : 500,
-        )
+        return writeError(req, error, { failed: 'Could not add the quick entry. Try again.' })
       }
     },
   },
@@ -1487,7 +1353,7 @@ export const dailyEndpoints: Endpoint[] = [
       if (body.rowId == null) return json({ error: 'rowId is required.' }, 400)
 
       const row = await findOwnRow(req, body.rowId)
-      if (!row) return json({ error: 'No such row.' }, 404)
+      if (!row) return json({ error: NO_SUCH_ROW }, 404)
       if (row.quickCalories == null) {
         return json({ error: 'This item is not a quick entry.' }, 400)
       }
@@ -1513,11 +1379,10 @@ export const dailyEndpoints: Endpoint[] = [
         })
         return json({ row: updated })
       } catch (error) {
-        const status = (error as { status?: number }).status
-        return json(
-          { error: (error as Error).message || 'Quick entry edit failed.' },
-          status === 400 ? 400 : 404,
-        )
+        return writeError(req, error, {
+          failed: 'Could not change the quick entry. Try again.',
+          gone: NO_SUCH_ROW,
+        })
       }
     },
   },
@@ -1536,6 +1401,7 @@ export const dailyEndpoints: Endpoint[] = [
         },
         sort: '-id',
         limit: 200,
+        pagination: false,
         depth: 0,
         req,
         overrideAccess: false,

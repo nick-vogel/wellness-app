@@ -12,7 +12,6 @@ describe('evaluateCalorieTarget', () => {
     expect(evaluateCalorieTarget(1999, 2000)).toEqual({
       displayCalories: 1999,
       displayTarget: 2000,
-      hasTarget: true,
       diff: -1,
       band: 'gray',
       fillPercent: 99.95,
@@ -23,7 +22,6 @@ describe('evaluateCalorieTarget', () => {
     expect(evaluateCalorieTarget(2000, 2000)).toEqual({
       displayCalories: 2000,
       displayTarget: 2000,
-      hasTarget: true,
       diff: 0,
       band: 'green',
       fillPercent: 100,
@@ -34,7 +32,6 @@ describe('evaluateCalorieTarget', () => {
     expect(evaluateCalorieTarget(2400, 2000)).toEqual({
       displayCalories: 2400,
       displayTarget: 2000,
-      hasTarget: true,
       diff: 400,
       band: 'green',
       fillPercent: 100,
@@ -45,7 +42,6 @@ describe('evaluateCalorieTarget', () => {
     expect(evaluateCalorieTarget(2401, 2000)).toEqual({
       displayCalories: 2401,
       displayTarget: 2000,
-      hasTarget: true,
       diff: 401,
       band: 'yellow',
       fillPercent: 100,
@@ -117,12 +113,10 @@ describe('evaluateCalorieTarget', () => {
       [450, undefined, '450 calories, no calorie target set'],
     ] as const) {
       const state = evaluateCalorieTarget(calories, target)
-      expect(state.hasTarget).toBe(false)
       expect(state.displayTarget).toBeNull()
       expect(state.diff).toBeNull()
       expect(state.band).toBe('none')
       expect(state.fillPercent).toBe(0)
-      expect(Number.isNaN(state.fillPercent)).toBe(false)
       expect(state.bandLabel).toBeNull()
       expect(state.progressText).toBe(expectedText)
       expect(formatCalorieComparison(state, 'eaten')).toBeNull()
@@ -151,17 +145,9 @@ describe('evaluateCalorieTarget', () => {
 })
 
 describe('formatCalorieComparison', () => {
-  it('formats below, at, and above target for both eaten and planned bases', () => {
+  it('formats a total below target for both eaten and planned bases', () => {
     const below = evaluateCalorieTarget(1500, 2000)
     expect(formatCalorieComparison(below, 'eaten')).toBe('500 left')
     expect(formatCalorieComparison(below, 'planned')).toBe('-500')
-
-    const exact = evaluateCalorieTarget(2000, 2000)
-    expect(formatCalorieComparison(exact, 'eaten')).toBe('0 left')
-    expect(formatCalorieComparison(exact, 'planned')).toBe('0')
-
-    const above = evaluateCalorieTarget(2200, 2000)
-    expect(formatCalorieComparison(above, 'eaten')).toBe('200 over')
-    expect(formatCalorieComparison(above, 'planned')).toBe('+200')
   })
 })

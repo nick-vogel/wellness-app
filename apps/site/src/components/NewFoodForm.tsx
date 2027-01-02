@@ -3,10 +3,11 @@ import { useRef, useState } from 'react'
 import { allergensForFood } from '@wellness/scan-record'
 
 import { AllergenNote } from '@/components/allergens'
+import { ErrorLine } from '@/components/ErrorLine'
 
 import type { ScanOutcome } from '@/components/ScanSheet'
 import { SCAN_REASON_FACT } from '@/lib/scan'
-import { PUBLIC_API_BASE } from '@/lib/api'
+import { api, expectPayloadOk } from '@/lib/api'
 
 // The confirm-and-correct step (v2 AC 17, 21).
 //
@@ -17,21 +18,14 @@ import { PUBLIC_API_BASE } from '@/lib/api'
 // SAVE IS DISABLED WHILE ANY MACRO IS EMPTY. `Foods.macroValidate` rejects a
 // non-number on a plain food, so a food cannot be saved with a hole in it.
 //
-// A macro Open Food Facts does not have is PREFILLED WITH 0 (Alex, 2026-08-03).
-// This reverses the earlier rule, which left it blank and made the member type
-// the 0 themselves. The reason is practical: in real use the number gets typed
-// off the packet when it is on the packet, and when it is missing 0 is what gets
-// entered anyway, every time. Automating the step the member always performs is
-// not a guess about the food.
+// A macro Open Food Facts does not have is PREFILLED WITH 0 (Alex, 2026-08-03):
+// when the packet has no figure either, 0 is what the member enters every time.
 //
-// What the old rule was protecting is still real, so it is kept as VISIBILITY
-// rather than friction: an auto-filled 0 is not silent. `autoZeroed` remembers
-// which macros were filled in for the member, the form names them on screen, and
-// touching one drops it from the set. A wrong 0 is now findable instead of
-// indistinguishable from a measured one, which is what the blank box was really
-// buying.
+// That 0 is never silent. `autoZeroed` remembers which macros were filled in for
+// the member, the form names them on screen, and touching one drops it from the
+// set, so a wrong 0 can be told from a measured one.
 
-const MACROS = [
+export const MACROS = [
   { key: 'calories', label: 'Calories' },
   { key: 'protein', label: 'Protein' },
   { key: 'carbs', label: 'Carbs' },
@@ -167,8 +161,8 @@ export function NewFoodForm({
           // it cannot be rescaled without inventing one.
           if (noBasisRef.current.has(key)) return [key, prev[key]]
           const base = per100g[key]
-          // Open Food Facts did not know this one and the member has not filled it
-          // in yet. It stays blank, and Save stays disabled until they do.
+          // Open Food Facts has no figure for this one, so there is nothing to
+          // rescale: what is in the box stays.
           if (base === null) return [key, prev[key]]
           return [key, String(Math.round(base * (weight / 100) * 100) / 100)]
         }),
@@ -193,9 +187,8 @@ export function NewFoodForm({
     setSaving(true)
     setError(null)
     try {
-      const res = await fetch(`${PUBLIC_API_BASE}/foods`, {
+      const res = await api('/foods', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: name.trim(),
@@ -210,7 +203,7 @@ export function NewFoodForm({
           // only on this screen.
           //
           // WHAT MAY BE CLAIMED is decided in one place, `allergensForFood`,
-          // because this form is now reached from two directions: a live scan,
+          // because this form is reached from two directions: a live scan,
           // and a `/scan` history entry replayed through `recordedScan` (#32).
           // Two copies of the rule would be two answers to "what does a food
           // inherit from a reading", and the weaker one would be the one a
@@ -218,10 +211,7 @@ export function NewFoodForm({
           ...(allergens ? { allergens } : {}),
         }),
       })
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { errors?: { message?: string }[] }
-        throw new Error(data.errors?.[0]?.message ?? 'could not save the food')
-      }
+      await expectPayloadOk(res, 'could not save the food')
       const { doc } = (await res.json()) as { doc: { id: number } }
       onSaved(doc.id)
     } catch (e) {
@@ -347,7 +337,11 @@ export function NewFoodForm({
           </p>
         ) : null}
 
-        {error ? <p className="mt-2 text-sm text-red-700">{error}</p> : null}
+        {error ? (
+          <div className="mt-2">
+            <ErrorLine message={error} />
+          </div>
+        ) : null}
 
         <div className="mt-4 flex gap-2">
           <button

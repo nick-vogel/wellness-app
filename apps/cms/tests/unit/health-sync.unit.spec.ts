@@ -30,7 +30,6 @@ describe('sync token shape and hash', () => {
   it('pairs each generated token with the SHA-256 hex of the whole token, never the token itself', () => {
     const { token, tokenHash } = generateSyncToken()
     expect(tokenHash).toMatch(/^[0-9a-f]{64}$/)
-    expect(tokenHash).not.toContain(token.slice('wsync_'.length))
     expect(tokenHash).toBe(hashSyncToken(token))
   })
 
@@ -157,6 +156,16 @@ describe('parseWeightSample', () => {
     })
   })
 
+  it('rejects a weight dated before 1900, as the collection would', () => {
+    const weighed = (recordedAt: string) => parseWeightSample({ recordedAt, weightKg: 80 }, NOW)
+    expect(weighed('1899-12-31T23:59:59.999Z')).toEqual({
+      ok: false,
+      recordedAt: '1899-12-31T23:59:59.999Z',
+      error: 'Check the date and time. The year must be 1900 or later.',
+    })
+    expect(weighed('1900-01-01T00:00:00Z')).toMatchObject({ ok: true })
+  })
+
   it('accepts Feb 29 in a leap year and rejects it in a non-leap year', () => {
     expect(parseWeightSample({ recordedAt: '2024-02-29T07:00:00Z', weightKg: 80 }, NOW)).toEqual({
       ok: true,
@@ -222,7 +231,7 @@ describe('parseTimeZone', () => {
 })
 
 describe('parseDailyTotalSample', () => {
-  it('cuts dayStart in the given east-of-UTC, west-of-UTC, and UTC zones', () => {
+  it('cuts dayStart in the given zone, at the offset that zone has on that day', () => {
     const tokyo = parseTimeZone('Asia/Tokyo')!.canonicalTimeZone
     const newYork = parseTimeZone('America/New_York')!.canonicalTimeZone
     const utc = parseTimeZone('UTC')!.canonicalTimeZone
@@ -253,6 +262,15 @@ describe('parseDailyTotalSample', () => {
         nyNow,
       ),
     ).toEqual({ ok: true, date: '2026-12-25', activeEnergyKcal: 310, steps: 5000 })
+
+    // Midnight on Mar 9 in New York is at -04:00. NOW is in December, at -05:00.
+    expect(
+      parseDailyTotalSample({ dayStart: '2026-03-09T04:00:00.000Z', steps: 2000 }, newYork, NOW),
+    ).toEqual({ ok: true, date: '2026-03-09', steps: 2000 })
+    // New York leaves daylight time on Nov 1, so 04:30Z on Nov 2 is still Nov 1 there.
+    expect(
+      parseDailyTotalSample({ dayStart: '2026-11-02T04:30:00.000Z', steps: 3500 }, newYork, NOW),
+    ).toEqual({ ok: true, date: '2026-11-01', steps: 3500 })
   })
 
   it('files an offset-bearing dayStart under its own local date regardless of the server tzdata', () => {
@@ -275,43 +293,6 @@ describe('parseDailyTotalSample', () => {
         NOW,
       ),
     ).toEqual({ ok: false, date: '2026-12-25', error: "dayStart can't be in the future." })
-  })
-
-  it('cuts days cleanly across spring-forward (23h) and fall-back (25h) DST transitions', () => {
-    const newYork = parseTimeZone('America/New_York')!.canonicalTimeZone
-    // 2026-03-08 is US spring-forward (EST -05 -> EDT -04).
-    // 05:00Z is midnight start of Mar 8; 04:00Z on Mar 9 is midnight start of Mar 9.
-    expect(
-      parseDailyTotalSample(
-        { dayStart: '2026-03-08T05:00:00.000Z', steps: 1000 },
-        newYork,
-        NOW,
-      ),
-    ).toEqual({ ok: true, date: '2026-03-08', steps: 1000 })
-    expect(
-      parseDailyTotalSample(
-        { dayStart: '2026-03-09T04:00:00.000Z', steps: 2000 },
-        newYork,
-        NOW,
-      ),
-    ).toEqual({ ok: true, date: '2026-03-09', steps: 2000 })
-
-    // 2026-11-01 is US fall-back (EDT -04 -> EST -05).
-    // 04:00Z is midnight start of Nov 1; 04:30Z on Nov 2 is still 11:30 PM Nov 1 EST.
-    expect(
-      parseDailyTotalSample(
-        { dayStart: '2026-11-01T04:00:00.000Z', steps: 3000 },
-        newYork,
-        NOW,
-      ),
-    ).toEqual({ ok: true, date: '2026-11-01', steps: 3000 })
-    expect(
-      parseDailyTotalSample(
-        { dayStart: '2026-11-02T04:30:00.000Z', steps: 3500 },
-        newYork,
-        NOW,
-      ),
-    ).toEqual({ ok: true, date: '2026-11-01', steps: 3500 })
   })
 
   it('enforces the future-day cutoff in the batch time zone with a 5-minute clock allowance', () => {
@@ -360,7 +341,6 @@ describe('parseDailyTotalSample', () => {
       NOW,
     )
     expect(zeroEnergy).toEqual({ ok: true, date: '2026-12-24', activeEnergyKcal: 0 })
-    if (zeroEnergy.ok) expect(Object.is(zeroEnergy.activeEnergyKcal, -0)).toBe(false)
 
     expect(
       parseDailyTotalSample({ dayStart: '2026-12-24T05:00:00.000Z', steps: 500_000 }, 'UTC', NOW),

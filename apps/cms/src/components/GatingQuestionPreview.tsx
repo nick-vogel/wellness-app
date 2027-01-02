@@ -3,10 +3,9 @@
 import { useFormFields } from '@payloadcms/ui'
 import React from 'react'
 
-// Shown only on the flagged gating food (admin.condition on the ui field):
-// makes AC 7's derivation visible in data terms before Phase 3 builds the
-// daily view. The question text comes from the food's CURRENT name in form
-// state, so a rename updates the preview live.
+// Shown only on the flagged gating food (admin.condition on the ui field): the
+// question the daily view will ask. The text comes from the food's CURRENT name
+// in form state, so a rename updates the preview live.
 export const GatingQuestionPreview: React.FC = () => {
   const name = useFormFields(([fields]) => fields?.name?.value as string | undefined)
 

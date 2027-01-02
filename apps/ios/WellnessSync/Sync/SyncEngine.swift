@@ -10,10 +10,8 @@ struct WeightBatch: Sendable {
     let returnedCount: Int
 }
 
-typealias WeightSourceError = HealthSourceError
-
 protocol WeightSource: Sendable {
-    func weights(after cursor: Data?, limit: Int) async throws(WeightSourceError) -> WeightBatch
+    func weights(after cursor: Data?, limit: Int) async throws(HealthSourceError) -> WeightBatch
 }
 
 /// Sends new weights and daily active-energy/step totals from Apple Health, in
@@ -21,7 +19,7 @@ protocol WeightSource: Sendable {
 ///
 /// It knows nothing of what started it, so the "Sync now" button and background
 /// observer wakes serialize through the same `sync()` call.
-actor SyncEngine: SyncTrigger {
+actor SyncEngine {
     /// The contract's cap on weights and on daily totals per request.
     static let batchLimit = 500
 
@@ -31,11 +29,19 @@ actor SyncEngine: SyncTrigger {
     private let cursors: any CursorStore
     private let dailyTotalsCursors: any DailyTotalsCursorStore
     private let tokens: any TokenStore
+    private let accounts: any ConnectedAccountStore
     private let status: any SyncStatusStore
     private let clock: any SyncClock
     private let onFinish: (@Sendable (SyncOutcome) -> Void)?
-    private let onJoinInFlight: (@Sendable () -> Void)?
-    private var running: Task<SyncOutcome, Never>?
+    private let onWait: (@Sendable () -> Void)?
+    /// Kept once it has finished, when waiting for it returns at once.
+    private var latest: Task<SyncOutcome, Never>?
+    private var latestCallers: Set<UUID> = []
+    /// Counts the times the cursors were cleared. A run that started before the
+    /// last one is another account's, so it may no longer send or save.
+    private var place = 0
+    private var isRunning = false
+    private var finishedRuns = 0
 
     init(
         source: any WeightSource,
@@ -44,10 +50,11 @@ actor SyncEngine: SyncTrigger {
         cursors: any CursorStore,
         dailyTotalsCursors: any DailyTotalsCursorStore,
         tokens: any TokenStore,
+        accounts: any ConnectedAccountStore,
         status: any SyncStatusStore,
         clock: any SyncClock = SystemSyncClock(),
         onFinish: (@Sendable (SyncOutcome) -> Void)? = nil,
-        onJoinInFlight: (@Sendable () -> Void)? = nil
+        onWait: (@Sendable () -> Void)? = nil
     ) {
         self.source = source
         self.dailyTotalsSource = dailyTotalsSource
@@ -55,43 +62,99 @@ actor SyncEngine: SyncTrigger {
         self.cursors = cursors
         self.dailyTotalsCursors = dailyTotalsCursors
         self.tokens = tokens
+        self.accounts = accounts
         self.status = status
         self.clock = clock
         self.onFinish = onFinish
-        self.onJoinInFlight = onJoinInFlight
+        self.onWait = onWait
     }
 
-    /// A call while a sync runs waits for that sync instead of starting
-    /// another, so two triggers never send the same batch twice.
+    /// Runs never overlap, so two triggers never send the same batch twice. A
+    /// call made while one runs waits for it, then gets a run that started after
+    /// the call: the running one may have read the token or Apple Health before
+    /// whatever caused the call. Every call that waited on one run shares the
+    /// next. Cancelling a caller stops the run it shares only when no other
+    /// caller is left, and never one it only waits for.
     func sync() async -> SyncOutcome {
-        if let running {
-            onJoinInFlight?()
-            return await running.value
+        var waitedFor = latest
+        if let previous = waitedFor {
+            onWait?()
+            let outcome = await previous.value
+            // The caller's background time ran out while it waited.
+            if Task.isCancelled { return outcome }
         }
-        // The task clears `running` itself, on the actor, as its last step.
-        // Cleared after `await task.value` instead, a call arriving before the
-        // first caller resumed would get this finished run's outcome and send
-        // nothing new.
-        let task = Task {
-            let outcome = await run()
-            running = nil
-            return outcome
+        while let next = latest, next != waitedFor {
+            let outcome = await share(next)
+            // The callers that reached it first all gave up, and stopped it.
+            guard next.isCancelled, !Task.isCancelled else { return outcome }
+            waitedFor = next
         }
-        running = task
-        return await task.value
+        // A run doesn't inherit its caller's cancellation, so it would start anyway.
+        if Task.isCancelled { return .failed(.ingest(.unreachable)) }
+        let task = Task { await run() }
+        latest = task
+        latestCallers = []
+        return await share(task)
     }
 
-    func cancelForBackgroundExpiration() {
-        running?.cancel()
+    private func share(_ run: Task<SyncOutcome, Never>) async -> SyncOutcome {
+        let caller = UUID()
+        latestCallers.insert(caller)
+        defer { latestCallers.remove(caller) }
+        return await withTaskCancellationHandler {
+            await run.value
+        } onCancel: {
+            Task { await self.leave(caller, run) }
+        }
+    }
+
+    private func leave(_ caller: UUID, _ run: Task<SyncOutcome, Never>) {
+        guard latestCallers.remove(caller) != nil, latestCallers.isEmpty else { return }
+        run.cancel()
+    }
+
+    /// Nil while a sync runs. Two equal marks mean none ran between them.
+    var quietMark: Int? { isRunning ? nil : finishedRuns }
+
+    /// Replaces the token, and starts Apple Health over from the beginning when
+    /// the cursors are not this account's. Nothing here suspends, so a run sees
+    /// all of it or none.
+    ///
+    /// The account is saved last, so an app that ends halfway holds the new
+    /// member's token under the old account's name, perhaps with its cursors. If
+    /// the new member is signed in, the Apple Health screen offers to connect
+    /// their account, and that repairs it. If the old one is, the screen says
+    /// connected while the phone syncs to the new one. A phone that had no account
+    /// stored shows nothing, and may skip the new member's older data.
+    func connect(token: String, account: ConnectedAccount, keepsPlace: Bool) throws {
+        try tokens.save(token)
+        if keepsPlace {
+            // A refusal was the old token's.
+            var current = status.load()
+            current.lastOutcome = nil
+            status.save(current)
+        } else {
+            place += 1
+            cursors.clear()
+            dailyTotalsCursors.save(DailyTotalsCursors())
+            status.save(SyncStatus())
+        }
+        accounts.save(account)
     }
 
     private func run() async -> SyncOutcome {
+        isRunning = true
+        defer {
+            isRunning = false
+            finishedRuns += 1
+        }
+        let place = place
         let token: String
         do {
-            guard let saved = try tokens.read() else { return finish(.failed(.noToken)) }
+            guard let saved = try tokens.read() else { return finish(.failed(.noToken), place) }
             token = saved
         } catch {
-            return finish(.failed(.tokenUnreadable))
+            return finish(.failed(.tokenUnreadable), place)
         }
 
         let now = clock.now()
@@ -111,22 +174,15 @@ actor SyncEngine: SyncTrigger {
         )
         let dailyTotals: [DailyTotal]
         do {
-            let rawTotals = try await dailyTotalsSource.dailyTotals(
+            dailyTotals = try await dailyTotalsSource.dailyTotals(
                 activeEnergyFrom: energyWindowStart,
                 stepsFrom: stepsWindowStart,
                 through: now,
                 timeZone: timeZone
             )
-            dailyTotals = rawTotals.compactMap { total -> DailyTotal? in
-                let dayStart = calendar.startOfDay(for: total.dayStart)
-                let energy = dayStart >= energyWindowStart ? total.activeEnergyKcal : nil
-                let steps = dayStart >= stepsWindowStart ? total.steps : nil
-                guard energy != nil || steps != nil else { return nil }
-                return DailyTotal(dayStart: total.dayStart, activeEnergyKcal: energy, steps: steps)
-            }
         } catch {
-            if Task.isCancelled { return finish(.failed(.ingest(.unreachable))) }
-            return finish(.failed(error == .locked ? .healthLocked : .healthUnreadable))
+            if Task.isCancelled { return finish(.failed(.ingest(.unreachable)), place) }
+            return finish(.failed(error == .locked ? .healthLocked : .healthUnreadable), place)
         }
 
         var weightsCaughtUp = false
@@ -134,19 +190,20 @@ actor SyncEngine: SyncTrigger {
         var sawEnergy = false
         var sawSteps = false
         while !weightsCaughtUp || nextDailyIndex < dailyTotals.count {
-            if Task.isCancelled { return finish(.failed(.ingest(.unreachable))) }
+            if Task.isCancelled { return finish(.failed(.ingest(.unreachable)), place) }
 
             var weightBatch: WeightBatch?
             if !weightsCaughtUp {
                 do {
                     let batch = try await source.weights(after: weightCursor, limit: Self.batchLimit)
+                    guard place == self.place else { return Self.replaced }
                     weightBatch = batch
                     if batch.returnedCount < Self.batchLimit {
                         weightsCaughtUp = true
                     }
                 } catch {
-                    if Task.isCancelled { return finish(.failed(.ingest(.unreachable))) }
-                    return finish(.failed(error == .locked ? .healthLocked : .healthUnreadable))
+                    if Task.isCancelled { return finish(.failed(.ingest(.unreachable)), place) }
+                    return finish(.failed(error == .locked ? .healthLocked : .healthUnreadable), place)
                 }
             }
 
@@ -155,15 +212,22 @@ actor SyncEngine: SyncTrigger {
             let payload = IngestPayload(
                 samples: weightBatch?.samples ?? [],
                 dailyTotals: dailyChunk,
-                timeZone: dailyChunk.isEmpty ? nil : timeZone.identifier
+                timeZone: timeZone
             )
 
             let summary: IngestSummary
             do {
                 summary = try await client.send(payload, token: token)
             } catch {
-                return finish(.failed(.ingest(error)))
+                // The member connected again while this run was sending, so the
+                // refusal says nothing about the connection they have now.
+                if error == .tokenRefused, let saved = try? tokens.read(), saved != token {
+                    return .failed(.ingest(error))
+                }
+                return finish(.failed(.ingest(error)), place)
             }
+
+            guard place == self.place else { return Self.replaced }
 
             // A read that returned nothing keeps the old cursor. Apple does not
             // say what `newAnchor` is while read access is off, and keeping it
@@ -205,10 +269,15 @@ actor SyncEngine: SyncTrigger {
             current.lastSyncedAt = summary.syncedAt
             status.save(current)
         }
-        return finish(.synced(counts))
+        return finish(.synced(counts), place)
     }
 
-    private func finish(_ outcome: SyncOutcome) -> SyncOutcome {
+    /// What a run answers once the phone changed account under it. Nothing shows
+    /// it: the connect that did so syncs again.
+    private static let replaced = SyncOutcome.failed(.ingest(.unreachable))
+
+    private func finish(_ outcome: SyncOutcome, _ place: Int) -> SyncOutcome {
+        guard place == self.place else { return Self.replaced }
         var current = status.load()
         current.lastOutcome = outcome
         status.save(current)

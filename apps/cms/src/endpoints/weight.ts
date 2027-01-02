@@ -1,50 +1,29 @@
-import { APIError, type Endpoint, type PayloadRequest } from 'payload'
+import { APIError, ValidationError, type Endpoint, type PayloadRequest } from 'payload'
 
 import type { WeightReading } from '@/payload-types'
 import { dateStringInTz, todayInHousehold } from '../lib/day'
+import { householdTz } from '../lib/householdTz'
 import { loadOwnWeightReadings } from '../lib/ownWeightReadings'
 import {
+  BAD_TIME_REFUSAL,
   READINGS_LIST_LIMIT,
   RECENT_AVERAGE_COUNT,
+  SAME_TIME_REFUSAL,
   WEIGHT_WINDOW_DAYS,
   kgToLbsDisplay,
   kgToLbsInput,
   lbsToKg,
+  parseTimestampIso,
   subtractDays,
   summarizeWeightReadings,
 } from '../lib/weight'
-
-const json = (data: unknown, status = 200) => Response.json(data, { status })
-
-const readBody = async (req: PayloadRequest): Promise<Record<string, unknown>> => {
-  try {
-    return ((await req.json?.()) ?? {}) as Record<string, unknown>
-  } catch {
-    return {}
-  }
-}
+import { json, orNull, readBody, writeError } from './shared'
 
 const parseIdParam = (req: PayloadRequest): number | null => {
   const raw = req.routeParams?.id
   if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return null
   const num = Number(raw)
   return Number.isSafeInteger(num) && num > 0 ? num : null
-}
-
-const parseTimestamp = (value: unknown): string | null => {
-  if (typeof value !== 'string' || value.trim() === '') return null
-  const parsed = new Date(value)
-  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null
-}
-
-const householdTz = async (req: PayloadRequest): Promise<string> => {
-  const settings = await req.payload.findGlobal({
-    slug: 'household-settings',
-    depth: 0,
-    req,
-    overrideAccess: false,
-  })
-  return settings.timezone || 'America/New_York'
 }
 
 const formatReading = (doc: WeightReading, timezone: string) => ({
@@ -56,29 +35,24 @@ const formatReading = (doc: WeightReading, timezone: string) => ({
   source: doc.source,
 })
 
-const loadOwnReading = async (
-  req: PayloadRequest,
-  id: number,
-): Promise<WeightReading | null> => {
-  try {
-    return (await req.payload.findByID({
+const NO_SUCH_READING = 'Weight reading not found.'
+
+/** The unique index refuses the second of two saves at once, and its own error names columns. */
+const plainDuplicate = (err: unknown) =>
+  err instanceof ValidationError && err.data.errors.some(({ path }) => path.includes('recorded_at'))
+    ? new APIError(SAME_TIME_REFUSAL, 400)
+    : err
+
+const loadOwnReading = (req: PayloadRequest, id: number): Promise<WeightReading | null> =>
+  orNull(
+    req.payload.findByID({
       collection: 'weight-readings',
       id,
       depth: 0,
       req,
       overrideAccess: false,
-    })) as WeightReading
-  } catch {
-    return null
-  }
-}
-
-const apiErrorResponse = (err: unknown, fallbackMessage: string) => {
-  if (err instanceof APIError) {
-    return json({ error: err.message }, err.status || 400)
-  }
-  return json({ error: fallbackMessage }, 400)
-}
+    }),
+  )
 
 export const weightEndpoints: Endpoint[] = [
   {
@@ -130,12 +104,14 @@ export const weightEndpoints: Endpoint[] = [
       if (body.recordedAt === undefined || body.recordedAt === null) {
         recordedAt = new Date().toISOString()
       } else {
-        const parsed = parseTimestamp(body.recordedAt)
-        if (!parsed) return json({ error: 'recordedAt must be a valid timestamp.' }, 400)
+        const parsed = parseTimestampIso(body.recordedAt)
+        if (!parsed) return json({ error: BAD_TIME_REFUSAL }, 400)
         recordedAt = parsed
       }
 
       try {
+        // Read before the write, so a failure here leaves nothing saved.
+        const timezone = await householdTz(req)
         const created = await req.payload.create({
           collection: 'weight-readings',
           data: {
@@ -148,10 +124,9 @@ export const weightEndpoints: Endpoint[] = [
           req,
           overrideAccess: false,
         })
-        const timezone = await householdTz(req)
         return json(formatReading(created, timezone), 201)
       } catch (err) {
-        return apiErrorResponse(err, 'Could not save weight reading.')
+        return writeError(req, plainDuplicate(err), { failed: 'Could not save your weight. Try again.' })
       }
     },
   },
@@ -162,10 +137,10 @@ export const weightEndpoints: Endpoint[] = [
       if (!req.user) return json({ error: 'Sign in first.' }, 401)
 
       const id = parseIdParam(req)
-      if (id === null) return json({ error: 'Weight reading not found.' }, 404)
+      if (id === null) return json({ error: NO_SUCH_READING }, 404)
 
       const existing = await loadOwnReading(req, id)
-      if (!existing) return json({ error: 'Weight reading not found.' }, 404)
+      if (!existing) return json({ error: NO_SUCH_READING }, 404)
 
       if (existing.source !== 'manual') {
         return json({ error: 'Only manual readings can be edited.' }, 400)
@@ -186,8 +161,8 @@ export const weightEndpoints: Endpoint[] = [
       }
 
       if (body.recordedAt !== undefined) {
-        const parsed = parseTimestamp(body.recordedAt)
-        if (!parsed) return json({ error: 'recordedAt must be a valid timestamp.' }, 400)
+        const parsed = parseTimestampIso(body.recordedAt)
+        if (!parsed) return json({ error: BAD_TIME_REFUSAL }, 400)
         data.recordedAt = parsed
       }
 
@@ -196,6 +171,7 @@ export const weightEndpoints: Endpoint[] = [
       }
 
       try {
+        const timezone = await householdTz(req)
         const updated = await req.payload.update({
           collection: 'weight-readings',
           id: existing.id,
@@ -204,10 +180,12 @@ export const weightEndpoints: Endpoint[] = [
           req,
           overrideAccess: false,
         })
-        const timezone = await householdTz(req)
         return json(formatReading(updated, timezone))
       } catch (err) {
-        return apiErrorResponse(err, 'Could not update weight reading.')
+        return writeError(req, plainDuplicate(err), {
+          failed: 'Could not update the reading. Try again.',
+          gone: NO_SUCH_READING,
+        })
       }
     },
   },
@@ -218,22 +196,29 @@ export const weightEndpoints: Endpoint[] = [
       if (!req.user) return json({ error: 'Sign in first.' }, 401)
 
       const id = parseIdParam(req)
-      if (id === null) return json({ error: 'Weight reading not found.' }, 404)
+      if (id === null) return json({ error: NO_SUCH_READING }, 404)
 
       const existing = await loadOwnReading(req, id)
-      if (!existing) return json({ error: 'Weight reading not found.' }, 404)
+      if (!existing) return json({ error: NO_SUCH_READING }, 404)
 
       if (existing.source !== 'manual') {
         return json({ error: 'Only manual readings can be deleted.' }, 400)
       }
 
-      await req.payload.delete({
-        collection: 'weight-readings',
-        id: existing.id,
-        req,
-        overrideAccess: false,
-      })
-      return json({ deleted: true, id: existing.id })
+      try {
+        await req.payload.delete({
+          collection: 'weight-readings',
+          id: existing.id,
+          req,
+          overrideAccess: false,
+        })
+        return json({ deleted: true, id: existing.id })
+      } catch (err) {
+        return writeError(req, err, {
+          failed: 'Could not delete the reading. Try again.',
+          gone: NO_SUCH_READING,
+        })
+      }
     },
   },
 ]

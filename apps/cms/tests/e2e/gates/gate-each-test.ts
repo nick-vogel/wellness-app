@@ -9,15 +9,14 @@ import {
 } from './lib'
 
 // GATE: every INDIVIDUAL test passes alone, selected by `-g`, in a fresh
-// invocation (30 today).
+// invocation.
 //
-// This is the granularity the whole project promises: "rerun just this one
+// This is the granularity the contract promises: "rerun just this one
 // test" has to be a true verdict, not a fake failure. A file-level gate cannot
 // see a test that depends on an earlier test in its OWN file.
 //
-// Neither the list nor the count is hardcoded - both come from
-// `playwright test --list --reporter=json` at runtime - so the phase 3 rename
-// and any future test are absorbed with no edit here.
+// The list comes from `playwright test --list --reporter=json` at runtime, so a
+// new test needs no edit here.
 //
 // Optional filter arguments scope it to a subset:
 //   pnpm exec tsx tests/e2e/gates/gate-each-test.ts daily-view

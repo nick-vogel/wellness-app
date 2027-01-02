@@ -1,23 +1,24 @@
 import { APIError, type CollectionConfig } from 'payload'
 
 import { isDateString } from '../lib/day'
-import { QUICK_NAME_MAX, validateQuickCalories } from '../lib/quickEntry'
+import { idOf } from '../lib/idOf'
+import { lockRow } from '../lib/lockRow'
+import { MEAL_SLOT_OPTIONS } from '../lib/mealSlots'
+import {
+  QUICK_CALORIES_MAX,
+  QUICK_CALORIES_MIN,
+  QUICK_NAME_MAX,
+  validateQuickCalories,
+} from '../lib/quickEntry'
 
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
+const sameOverride = (a: unknown, b: unknown): boolean => {
+  const parts = (rows: unknown) =>
+    ((rows ?? []) as { food?: unknown; qty?: unknown }[]).map((row) => [
+      String(idOf(row.food) ?? ''),
+      row.qty ?? null,
+    ])
+  return JSON.stringify(parts(a)) === JSON.stringify(parts(b))
 }
-
-export const MEAL_SLOT_OPTIONS = [
-  { label: 'Meal 1', value: '1' },
-  { label: 'Meal 2', value: '2' },
-  { label: 'Meal 3', value: '3' },
-  { label: 'Meal 4', value: '4' },
-  { label: 'Meal 5', value: '5' },
-  { label: 'Meal 6', value: '6' },
-]
 
 // One day item per row (Decision 4). A food row snapshots (mealSlot, food,
 // qty) only, with mealSlot null on a row logged in calories mode
@@ -67,12 +68,10 @@ export const CheckOffs: CollectionConfig = {
     // Pin to the ROW'S OWNER, not to the actor. MemberDays pins to the actor
     // (`data.member = req.user.id`) and copying that here would CORRUPT DATA:
     // Foods' afterChange clears comboOverride on every row referencing a food
-    // demoted from combo to plain, matched with NO member filter and written
-    // as the food's editor. It is the one legitimate authenticated write that
-    // touches the other member's row, so an actor-based pin silently reassigns
-    // that row to whoever edited the food. There is a regression test for
-    // exactly this (check-offs-member-pin.int.spec.ts); it fails against the
-    // actor-based pin while every other suite stays green.
+    // saved as plain, matched with NO member filter and written as the food's
+    // editor. It is the one legitimate authenticated write that touches the
+    // other member's row, so an actor-based pin silently reassigns that row to
+    // whoever edited the food (check-offs-member-pin.int.spec.ts).
     //
     // originalDoc is built from an afterRead BEFORE beforeChange runs, so on an
     // update it carries the row's real owner even when the actor is the other
@@ -92,14 +91,11 @@ export const CheckOffs: CollectionConfig = {
       // quick entry. A quick entry is always eaten, because regeneration
       // deletes unchecked rows and calories mode shows checked rows only:
       // unchecked, its typed number would be swept or hidden.
-      async ({ data, originalDoc }) => {
+      async ({ data }) => {
         if (!data) return data
 
-        const food = data.food === undefined ? originalDoc?.food : data.food
-        const quickCalories =
-          data.quickCalories === undefined ? originalDoc?.quickCalories : data.quickCalories
-        const hasFood = idOf(food) != null
-        const isQuick = quickCalories != null
+        const hasFood = idOf(data.food) != null
+        const isQuick = data.quickCalories != null
         if (hasFood && isQuick) {
           throw new APIError('A day row has a food or a quick-entry calorie number, not both.', 400)
         }
@@ -108,29 +104,38 @@ export const CheckOffs: CollectionConfig = {
         }
         if (!isQuick) return data
 
-        const checked = data.checked === undefined ? originalDoc?.checked : data.checked
-        if (checked !== true) {
+        if (data.checked !== true) {
           throw new APIError('A quick entry is always eaten, so it cannot be unchecked.', 400)
         }
-        const override = data.comboOverride === undefined ? originalDoc?.comboOverride : data.comboOverride
-        if (Array.isArray(override) && override.length > 0) {
+        if (Array.isArray(data.comboOverride) && data.comboOverride.length > 0) {
           throw new APIError('A quick entry has no food, so it cannot carry a component override.', 400)
         }
         return data
       },
       // Friendly single-request duplicate error on the identity the unique
-      // index enforces (same pattern as MealDayTemplates). Partial update
-      // data may omit key fields - fall back to the stored doc. A null
-      // mealSlot (a calories-mode row) has no identity, so it skips the check,
-      // including a write that sets the slot to null on a plan row.
-      async ({ data, originalDoc, req }) => {
+      // index enforces (same pattern as MealDayTemplates). Payload 3.97.0 has
+      // already filled the fields an update left out from the stored row, so a
+      // null mealSlot or food is a cleared field. A null member is not:
+      // beforeChange puts the row's owner back. A row with no mealSlot (calories
+      // mode) or no food (a quick entry) has no identity, so it skips the check.
+      async ({ data, operation, originalDoc, req }) => {
         if (!data) return data
 
+        const { date, mealSlot } = data
         const member = idOf(data.member) ?? idOf(originalDoc?.member)
-        const date = data.date ?? originalDoc?.date
-        const mealSlot = data.mealSlot === undefined ? originalDoc?.mealSlot : data.mealSlot
-        const food = idOf(data.food) ?? idOf(originalDoc?.food)
-        if (member === undefined || !date || !mealSlot || food == null) return data
+        const food = idOf(data.food)
+        if (member == null || !date || !mealSlot || food == null) return data
+        // A row that keeps its identity is already the only one with it. Payload
+        // duplicates a row as a create with originalDoc set, so that still looks.
+        if (
+          operation === 'update' &&
+          String(member) === String(idOf(originalDoc?.member)) &&
+          date === originalDoc?.date &&
+          mealSlot === originalDoc?.mealSlot &&
+          String(food) === String(idOf(originalDoc?.food))
+        ) {
+          return data
+        }
 
         const existing = await req.payload.find({
           collection: 'check-offs',
@@ -144,12 +149,13 @@ export const CheckOffs: CollectionConfig = {
             ],
           },
           limit: 1,
+          pagination: false,
           depth: 0,
           req,
         })
         if (existing.docs.length > 0) {
           throw new APIError(
-            'A check-off row for this (member, date, meal slot, food) already exists.',
+            'That meal already has this food, so nothing was changed.',
             400,
           )
         }
@@ -162,8 +168,18 @@ export const CheckOffs: CollectionConfig = {
         if (!data || !Array.isArray(data.comboOverride) || data.comboOverride.length === 0) {
           return data
         }
-        const foodId = idOf(data.food) ?? idOf(originalDoc?.food)
+        const foodId = idOf(data.food)
         if (foodId == null) return data
+        // Payload fills the fields a write leaves out from the stored row, so a
+        // plain tick carries the stored override here. It must not wait for a
+        // combo being made plain, or be refused after one (wellness#132).
+        if (
+          String(foodId) === String(idOf(originalDoc?.food)) &&
+          sameOverride(data.comboOverride, originalDoc?.comboOverride)
+        ) {
+          return data
+        }
+        await lockRow(req, 'foods', foodId, 'share')
         const rowFood = await req.payload.findByID({
           collection: 'foods',
           id: foodId,
@@ -231,8 +247,8 @@ export const CheckOffs: CollectionConfig = {
       name: 'quickCalories',
       type: 'number',
       label: 'Quick entry calories',
-      min: 1,
-      max: 10000,
+      min: QUICK_CALORIES_MIN,
+      max: QUICK_CALORIES_MAX,
       validate: (value: unknown) => validateQuickCalories(value),
       admin: {
         description:

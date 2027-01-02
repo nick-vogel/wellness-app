@@ -5,6 +5,7 @@ import {
   collapseRows,
   moveRow,
   removeRow,
+  setRowFood,
   updateRow,
   type BuilderRow,
 } from '@/lib/builderRows'
@@ -43,6 +44,28 @@ describe('builderRows', () => {
     expect(updateRow(rows, 'nope', { qty: 9 })).toEqual(rows)
   })
 
+  it('a row remembers that its food was cleared, until it is given one again', () => {
+    const cleared = setRowFood([row('a', { foodId: '42', qty: 3 })], 'a', undefined)
+    expect(cleared[0]).toMatchObject({ foodId: undefined, qty: 3, foodCleared: true })
+    // Backspace in the emptied picker clears once more.
+    expect(setRowFood(cleared, 'a', undefined)[0]!.foodCleared).toBe(true)
+    expect(setRowFood(cleared, 'a', '7')[0]).toMatchObject({
+      foodId: '7',
+      qty: 3,
+      foodCleared: false,
+    })
+  })
+
+  it('a new row counts as cleared only once it has been given a food', () => {
+    const rows = setRowFood([row('a', { qty: 3 }), row('b')], 'a', undefined)
+    expect(rows[0]!.foodCleared).toBe(false)
+    const given = setRowFood(rows, 'a', '42')
+    expect(setRowFood(given, 'a', undefined).map((r) => Boolean(r.foodCleared))).toEqual([
+      true,
+      false,
+    ])
+  })
+
   it('moveRow reorders and preserves every row exactly once', () => {
     const rows = [row('a'), row('b'), row('c')]
     expect(keys(moveRow(rows, 'c', -1))).toEqual(['a', 'c', 'b'])
@@ -72,15 +95,12 @@ describe('builderRows', () => {
     const rows = [row('a'), row('b'), row('c'), row('d')]
     // collapse b and d -> combo sits at b's position, a and c remain in order.
     expect(keys(collapseRows(rows, ['b', 'd'], combo))).toEqual(['a', 'combo', 'c'])
+    expect(keys(collapseRows(rows, ['b'], combo))).toEqual(['a', 'combo', 'c', 'd'])
   })
 
-  it('collapseRows never loses or duplicates a non-collapsed row', () => {
-    const rows = [row('a'), row('b'), row('c')]
-    const next = collapseRows(rows, ['b'], combo)
-    expect(keys(next)).toEqual(['a', 'combo', 'c'])
-    // every original non-collapsed row present exactly once
-    expect(next.filter((r) => r.key === 'a')).toHaveLength(1)
-    expect(next.filter((r) => r.key === 'c')).toHaveLength(1)
+  it('collapseRows gives the combo the meal of the topmost row it replaces', () => {
+    const rows = [row('a'), row('b', { mealSlot: '3' }), row('c', { mealSlot: '5' })]
+    expect(collapseRows(rows, ['b', 'c'], combo)[1]).toMatchObject({ key: 'combo', mealSlot: '3' })
   })
 
   it('collapseRows with no matching key returns a copy unchanged', () => {

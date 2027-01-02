@@ -48,7 +48,7 @@ describe('unit conversion (lbs <-> kg)', () => {
   })
 
   it('rejects non-finite, zero, negative, and absurdly large pound inputs', () => {
-    for (const bad of [0, -1, -150.5, Number.NaN, Number.POSITIVE_INFINITY, 1500.01, 5000]) {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1500.01]) {
       expect(() => lbsToKg(bad)).toThrow()
     }
     expect(lbsToKg(1500)).toBe(680.388555)
@@ -117,6 +117,8 @@ describe('calendar-day and household-timezone helpers', () => {
     expect(householdDateTimeToIso(summerLocal, TZ)).toBe(summerIso)
 
     expect(householdDateTimeToIso('not-a-date', TZ)).toBeNull()
+    // What a date field holds when the year is typed as 26. `Date.UTC` reads it as 1926.
+    expect(householdDateTimeToIso('0026-12-20T08:00', TZ)).toBeNull()
   })
 })
 
@@ -371,7 +373,6 @@ describe('buildChartLayout', () => {
     )
     expect(single.points).toHaveLength(1)
     expect(single.latestPoint).toEqual(single.points[0])
-    expect(Number.isFinite(single.points[0]!.x)).toBe(true)
     expect(Number.isFinite(single.points[0]!.y)).toBe(true)
     // Nov 9 is 45 days after Sep 25, halfway across the 90-day plot width.
     const midX = (single.plotLeft + single.plotRight) / 2

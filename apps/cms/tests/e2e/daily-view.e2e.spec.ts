@@ -3,23 +3,24 @@ import { expect, test, type Page } from '@playwright/test'
 import {
   PHONE,
   HOOK_TIMEOUT,
+  api,
+  createDinner,
+  createFood,
   deleteFixturesByPrefix,
   enrollAndLand,
   getOwnMacroTargets,
   gotoHydrated,
   provisionOwnDay,
   resetOwnDay,
-  restoreOwnMacroTargets,
+  setOwnMacroTargets,
   setOwnTrackingMode,
   shotDir,
   type MacroTargets,
 } from './helpers'
-import { CMS_URL, SITE_URL } from './helpers/urls'
+import { SITE_URL } from './helpers/urls'
 
-// Phase 3 Step 5 gate: the daily view walkthrough at a phone-width viewport
-// (390px) against the real nutrition seed. Runs AFTER passkey.e2e.spec.ts
-// (z- prefix; the suites share the two seeded accounts and the passkey spec
-// asserts exact passkey counts).
+// The daily view walkthrough at a phone-width viewport
+// (390px) against the real nutrition seed, and the day page after a target edit.
 
 const SHOTS = shotDir('daily-walkthrough')
 
@@ -27,6 +28,19 @@ const SHOTS = shotDir('daily-walkthrough')
 const PREFIX = 'DV '
 
 const checkedCount = (page: Page) => page.locator('input[type="checkbox"]:checked').count()
+
+/** Checks the first row with calories, and waits for the save to land. */
+const checkRowWithCalories = async (page: Page) => {
+  const row = page
+    .locator('li', { has: page.locator('[data-testid^="row-macros-"]', { hasText: /^[1-9]/ }) })
+    .first()
+  await Promise.all([
+    page.waitForResponse(
+      (res) => res.url().includes('/api/check-offs/') && res.request().method() === 'PATCH',
+    ),
+    row.getByRole('checkbox').check(),
+  ])
+}
 
 /**
  * Alex's seeded macro targets, captured BEFORE any test mutates them.
@@ -80,9 +94,9 @@ test.beforeAll(async ({ browser }) => {
 /**
  * Restores Alex's targets, and proves the restore landed (spec AC 9).
  *
- * In `afterAll` rather than as a trailing statement in the third test, which is
- * the whole point: a failing assertion above it used to skip the restore
- * entirely and leak an edited target into every later spec and every later run.
+ * In `afterAll` rather than as a trailing statement in the third test, where a
+ * failing assertion above it would skip the restore and leak an edited target
+ * into every later spec and every later run.
  *
  * The restore runs FIRST and unconditionally, so even a failing assertion below
  * leaves the account clean for whatever runs next. The hook establishes its own
@@ -99,7 +113,7 @@ test.afterAll(async ({ browser }) => {
 
   const ctx = await browser.newContext({ viewport: PHONE })
   const page = await enrollAndLand(ctx, 'alex@example.com')
-  await restoreOwnMacroTargets(page, seededTargets)
+  await setOwnMacroTargets(page, seededTargets)
   const restored = await getOwnMacroTargets(page)
   await ctx.close()
 
@@ -117,12 +131,9 @@ test('daily walkthrough at phone width: flow, pre-fill, controls, isolation, no-
   // and Sam is enrolled up here rather than at her own leg below to make that
   // possible: `resetOwnDay` is own-row, so only Sam can reset Sam's day.
   //
-  // This is load-bearing for ALEX'S FIRST TAP, not just for her leg. The dinner
-  // list renders "<dinner> <other member>'s pick" once the other member has
-  // answered, so a leftover day of Sam's renames the button from "Tacos" to
-  // "Tacos Sam's pick" - and the `exact: true` locator below then matches
-  // nothing and waits until the test times out. That is what the second run of
-  // `gate-order` case (b) caught, three minutes at a time.
+  // Alex's first tap depends on it. The dinner list renders "<dinner> <other
+  // member>'s pick" once the other member has answered, so a leftover day of
+  // Sam's turns "Tacos" into "Tacos Sam's pick" and the exact locator finds nothing.
   const sam = await enrollAndLand(samCtx, 'sam@example.com')
   await resetOwnDay(sam)
 
@@ -132,7 +143,7 @@ test('daily walkthrough at phone width: flow, pre-fill, controls, isolation, no-
   // with null answers and no check-offs), so this test can run twice against one
   // database. The teardown resets the day as its first act, which is what makes
   // the dinner question appear again on the reload below.
-  await deleteFixturesByPrefix(alex, PREFIX, 'meal')
+  await deleteFixturesByPrefix(alex, PREFIX)
   await alex.reload()
   await alex.waitForLoadState('networkidle')
   await expect(alex.getByRole('heading', { name: "What's for dinner tonight?" })).toBeVisible()
@@ -179,11 +190,6 @@ test('daily walkthrough at phone width: flow, pre-fill, controls, isolation, no-
   //     named SUGGESTION (per-member days AC 5) - not a pre-filled answer -
   //     her gate question starts blank (AC 4), her day generates only on
   //     her own taps, and Alex's check-off did not touch her list. ---
-  sam.on('response', (res) => {
-    if (res.url().includes('/daily/')) {
-      console.log(`[sam] ${res.request().method()} ${res.url()} -> ${res.status()}`)
-    }
-  })
   // Her page has been open since the top of the test, so reload it to pick up
   // the dinner Alex has since chosen.
   await sam.reload()
@@ -195,23 +201,25 @@ test('daily walkthrough at phone width: flow, pre-fill, controls, isolation, no-
   await expect(sam.getByTestId('dinner-suggestion')).toContainText('Alex picked Tacos')
   const suggestedButton = sam.getByRole('button', { name: /^Tacos Alex's pick$/ })
   await expect(suggestedButton).toBeVisible()
-  await expect(suggestedButton).toHaveClass(/border-dashed/)
+  await expect(suggestedButton).toHaveCSS('border-top-style', 'dashed')
+  // A suggestion is not an answer.
+  await expect(suggestedButton).toHaveAttribute('aria-pressed', 'false')
   // No rows exist for her yet: the suggestion is informational only.
   await expect(sam.getByRole('checkbox')).toHaveCount(0)
   await sam.screenshot({ path: `${SHOTS}/04b-sam-suggestion.png`, fullPage: true })
 
   // One tap takes the suggestion; the gate question opens with NEITHER
-  // option highlighted even though Alex answered his 'yes' earlier.
+  // option chosen even though Alex answered his 'yes' earlier.
   await suggestedButton.click()
   await expect(
     sam.getByRole('heading', { name: 'Did you have Protein oats (48g) today?' }),
   ).toBeVisible()
-  await expect(sam.getByRole('button', { name: 'yes', exact: true })).not.toHaveClass(
-    /border-indigo-600/,
-  )
-  await expect(sam.getByRole('button', { name: 'no', exact: true })).not.toHaveClass(
-    /border-indigo-600/,
-  )
+  for (const answer of ['yes', 'no']) {
+    await expect(sam.getByRole('button', { name: answer, exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    )
+  }
   await sam.screenshot({ path: `${SHOTS}/04c-sam-gate-blank.png` })
 
   // Her own gate answer completes the pair and generates HER day, unchecked.
@@ -230,16 +238,14 @@ test('daily walkthrough at phone width: flow, pre-fill, controls, isolation, no-
   // --- No-template state names the dinner and the gate answer (AC 10). ---
   // A dinner that has NO template for either member, created through the
   // admin REST API as a signed-in member (deterministic, seed-independent).
-  await alex.evaluate(async (CMS) => {
-    const res = await fetch(`${CMS}/api/dinners`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'DV Only Dinner (e2e)' }),
-    })
-    if (!res.ok) throw new Error(`dinner create failed: ${res.status}`)
-  }, CMS_URL)
+  await createDinner(alex, 'DV Only Dinner (e2e)')
+  await alex.getByRole('button', { name: 'Change', exact: true }).nth(1).click()
+  await expect(alex.getByRole('button', { pressed: true })).toHaveText('yes')
+  await alex.getByRole('button', { name: 'yes', exact: true }).click()
+  // The day is back, so the answer's reload cannot close the dinner list.
+  await expect(alex.getByRole('checkbox').first()).toBeEnabled()
   await alex.getByRole('button', { name: 'Change' }).first().click()
+  await expect(alex.getByRole('button', { pressed: true })).toHaveText('Tacos')
   await alex.getByRole('button', { name: 'DV Only Dinner (e2e)' }).click()
   await expect(alex.getByText('No meal plan exists for you for')).toBeVisible()
   await expect(alex.getByText('DV Only Dinner (e2e)').last()).toBeVisible()
@@ -280,18 +286,10 @@ test('daily walkthrough at phone width: flow, pre-fill, controls, isolation, no-
   // --- AC 20 manual gate: swap an item at phone width, watch totals move.
   //     A raisin variant food is created once (admin REST path), then
   //     swapped in for the craisins on Alex's day. ---
-  await alex.evaluate(async (CMS) => {
-    const res = await fetch(`${CMS}/api/foods`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'DV Raisins (e2e)',
-        macros: { calories: 160, protein: 2, carbs: 42, fat: 0, fiber: 2 },
-      }),
-    })
-    if (!res.ok) throw new Error(`food create failed: ${res.status}`)
-  }, CMS_URL)
+  await createFood(alex, {
+    name: 'DV Raisins (e2e)',
+    macros: { calories: 160, protein: 2, carbs: 42, fat: 0, fiber: 2 },
+  })
   // The bar defaults to Eaten (consumed) now, and this row is unchecked, so a
   // swap must be watched in PLANNED mode for the figure to move. Reading the
   // wrong basis here is exactly the mode-aware trap the v2 plan called out.
@@ -332,38 +330,30 @@ test('daily walkthrough at phone width: flow, pre-fill, controls, isolation, no-
 test('v2: add an ad-hoc item, and open a combo from its badge', async ({ browser }) => {
   const ctx = await browser.newContext({ viewport: PHONE })
   const alex = await enrollAndLand(ctx, 'alex@example.com')
-  // PROVISION the day rather than inheriting it. This test used to open on a
-  // checkbox that existed only because the walkthrough above had generated the
-  // day, which is why it was one of the nine tests that could not run alone.
-  await deleteFixturesByPrefix(alex, PREFIX, 'meal')
+  await deleteFixturesByPrefix(alex, PREFIX)
   await provisionOwnDay(alex)
   await alex.reload()
   await alex.waitForLoadState('networkidle')
   await expect(alex.getByRole('checkbox').first()).toBeVisible()
 
-  // Clean day (two-tap confirm), so the assertions are exact.
+  const consumedCalories = () =>
+    alex.getByTestId('total-calories').textContent().then((t) => Number(t))
+
+  // --- Reset my day takes two taps, and it clears what was eaten. ---
+  await checkRowWithCalories(alex)
+  await expect.poll(consumedCalories).toBeGreaterThan(0)
   await alex.getByRole('button', { name: 'Reset my day' }).click()
   await alex
     .getByRole('button', { name: 'Tap again to reset (removes checks, swaps and quick entries)' })
     .click()
-
-  const consumedCalories = () =>
-    alex.getByTestId('total-calories').textContent().then((t) => Number(t))
   await expect.poll(consumedCalories).toBe(0)
+  expect(await checkedCount(alex)).toBe(0)
 
   // --- AC 7: add a food that is not in today's template. ---
-  await alex.evaluate(async (CMS) => {
-    const res = await fetch(`${CMS}/api/foods`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'DV Shake (e2e)',
-        macros: { calories: 250, protein: 30, carbs: 8, fat: 4, fiber: 1 },
-      }),
-    })
-    if (!res.ok) throw new Error(`food create failed: ${res.status}`)
-  }, CMS_URL)
+  const shakeId = await createFood(alex, {
+    name: 'DV Shake (e2e)',
+    macros: { calories: 250, protein: 30, carbs: 8, fat: 4, fiber: 1 },
+  })
 
   await alex.getByTestId('add-item').click()
   const addDialog = alex.getByRole('dialog', { name: 'Add an item' })
@@ -395,24 +385,11 @@ test('v2: add an ad-hoc item, and open a combo from its badge', async ({ browser
   // --- AC 9: the combo badge on a day row opens the combo. ---
   // Build the combo here rather than leaning on the seed: whether Alex's Tacos
   // template happens to contain a combo is not this test's business.
-  await alex.evaluate(async (CMS) => {
-    const list = await fetch(`${CMS}/api/foods?limit=300&depth=0`, {
-      credentials: 'include',
-    })
-    const data = (await list.json()) as { docs: { id: number; name: string }[] }
-    const shake = data.docs.find((f) => f.name === 'DV Shake (e2e)')!
-    const res = await fetch(`${CMS}/api/foods`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'DV Bowl (e2e)',
-        isCombo: true,
-        components: [{ food: shake.id, qty: 2 }],
-      }),
-    })
-    if (!res.ok) throw new Error(`combo create failed: ${res.status}`)
-  }, CMS_URL)
+  await createFood(alex, {
+    name: 'DV Bowl (e2e)',
+    isCombo: true,
+    components: [{ food: shakeId, qty: 2 }],
+  })
 
   await alex.reload()
   await alex.waitForLoadState('networkidle')
@@ -430,31 +407,18 @@ test('v2: add an ad-hoc item, and open a combo from its badge', async ({ browser
   // detail must show THIS member's edited version, not the saved combo. Without
   // an override in play, a link that silently dropped its rowId would still
   // look correct here.
-  // Write the override through the API rather than the combo editor's UI. What
-  // this test is for is that the BADGE LINK carries the rowId, so the detail
-  // shows the member's edited version; the editor's own inputs are v1's
-  // territory and are covered there. Driving them here made the setup race
-  // (filling a controlled number input and clicking Save in the same tick saved
-  // the OLD value, which passed locally and failed in CI, so the assertion was
-  // silently testing the shared combo).
-  await alex.evaluate(async (CMS) => {
-    const state = await fetch(`${CMS}/api/daily/state`, {
-      credentials: 'include',
-    }).then((r) => r.json() as Promise<{ rows: { id: number; food: { id: number; name: string } }[] }>)
-    const row = state.rows.find((r) => r.food.name === 'DV Bowl (e2e)')!
-    const foods = await fetch(`${CMS}/api/foods?limit=300&depth=0`, {
-      credentials: 'include',
-    }).then((r) => r.json() as Promise<{ docs: { id: number; name: string }[] }>)
-    const shake = foods.docs.find((f) => f.name === 'DV Shake (e2e)')!
-    const res = await fetch(`${CMS}/api/check-offs/${row.id}`, {
-      method: 'PATCH',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      // Today only: 5 shakes instead of the saved 2.
-      body: JSON.stringify({ comboOverride: [{ food: shake.id, qty: 5 }] }),
-    })
-    if (!res.ok) throw new Error(`override failed: ${res.status}`)
-  }, CMS_URL)
+  // The override goes in through the API and not the combo editor: filling its
+  // controlled number input and saving in the same tick saves the old value.
+  const { rows } = await api<{ rows: { id: number; food: { name: string } }[] }>(
+    alex,
+    '/api/daily/state',
+  )
+  const bowlRow = rows.find((r) => r.food?.name === 'DV Bowl (e2e)')!
+  await api(alex, `/api/check-offs/${bowlRow.id}`, {
+    method: 'PATCH',
+    // Today only: 5 shakes instead of the saved 2.
+    body: JSON.stringify({ comboOverride: [{ food: shakeId, qty: 5 }] }),
+  })
 
   await alex.reload()
   await alex.waitForLoadState('networkidle')
@@ -484,14 +448,7 @@ test('v2: add an ad-hoc item, and open a combo from its badge', async ({ browser
   await expect(alex.locator('li', { hasText: 'DV Shake (e2e)' }).first().getByRole('checkbox')).toBeChecked()
 
   // --- A plain food's id renders the not-a-combo state, never a blank page. ---
-  const plainId = await alex.evaluate(async (CMS) => {
-    const res = await fetch(`${CMS}/api/foods?limit=100&depth=0`, {
-      credentials: 'include',
-    })
-    const data = (await res.json()) as { docs: { id: number; isCombo?: boolean }[] }
-    return data.docs.find((f) => !f.isCombo)!.id
-  }, CMS_URL)
-  await gotoHydrated(alex, `${SITE_URL}/food/${plainId}`)
+  await gotoHydrated(alex, `${SITE_URL}/food/${shakeId}`)
   await expect(alex.getByTestId('not-a-combo')).toBeVisible()
 
   await ctx.close()
@@ -504,7 +461,9 @@ test('v2: add an ad-hoc item, and open a combo from its badge', async ({ browser
 test('editing your targets on /account moves the day comparisons', async ({ browser }) => {
   const ctx = await browser.newContext({ viewport: PHONE })
   const alex = await enrollAndLand(ctx, 'alex@example.com')
-  await alex.waitForLoadState('networkidle')
+  await provisionOwnDay(alex)
+  await gotoHydrated(alex, `${SITE_URL}/`)
+  await checkRowWithCalories(alex)
 
   await gotoHydrated(alex, `${SITE_URL}/account`)
   const caloriesBox = alex.getByTestId('target-calories')
@@ -524,28 +483,24 @@ test('editing your targets on /account moves the day comparisons', async ({ brow
   await alex.getByTestId('targets-save').click()
   await expect(alex.getByTestId('targets-save')).toHaveText('Saved')
 
-  // The server now holds the new target, and the day math follows it.
-  const state = await alex.evaluate(async (CMS) => {
-    const res = await fetch(`${CMS}/api/daily/state`, { credentials: 'include' })
-    return (await res.json()) as {
-      targets: { calories?: number }
-      totals: { consumed: { calories: number } }
-      remaining: { calories?: number }
-    }
-  }, CMS_URL)
-  expect(state.targets.calories).toBe(2345)
-  expect(state.remaining.calories).toBe(2345 - state.totals.consumed.calories)
+  // The day page compares what was eaten with the new target.
+  await gotoHydrated(alex, `${SITE_URL}/`)
+  const eaten = Number(await alex.getByTestId('total-calories').textContent())
+  expect(eaten).toBeGreaterThan(0)
+  await expect(alex.getByTestId('compare-calories')).toHaveText(`${2345 - eaten} left`)
 
   // A cleared box is an honest "no target": the comparison disappears rather
   // than comparing against zero (which would paint every day as over).
+  await gotoHydrated(alex, `${SITE_URL}/account`)
   await caloriesBox.fill('')
   await alex.getByTestId('targets-save').click()
   await expect(alex.getByTestId('targets-save')).toHaveText('Saved')
-  const cleared = await alex.evaluate(async (CMS) => {
-    const res = await fetch(`${CMS}/api/daily/state`, { credentials: 'include' })
-    return (await res.json()) as { targets: { calories?: number } }
-  }, CMS_URL)
-  expect(cleared.targets.calories ?? null).toBeNull()
+  // The day page treats a saved zero as no target too, so read what was saved.
+  expect((await getOwnMacroTargets(alex))?.calories).toBeNull()
+  await gotoHydrated(alex, `${SITE_URL}/`)
+  await expect(alex.getByTestId('set-calorie-target')).toBeVisible()
+  await expect(alex.getByTestId('total-calories')).toHaveText(String(eaten))
+  await expect(alex.getByTestId('compare-calories')).toHaveCount(0)
 
   // NO restore here. It lives in `test.afterAll`, so it runs even when an
   // assertion above this line throws - which a trailing statement never does.

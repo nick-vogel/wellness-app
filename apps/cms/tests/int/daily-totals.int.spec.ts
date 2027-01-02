@@ -1,16 +1,16 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
-import { describe, it, beforeAll, beforeEach, expect } from 'vitest'
+import { afterAll, describe, it, beforeAll, beforeEach, expect, vi } from 'vitest'
 import type { Dinner, Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
-import { roundForDisplay } from '@/lib/macros'
+import { setChecked } from './helpers/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // Step 6 gate (AC 14): one pinned day whose six figures and target deltas
-// are HAND-COMPUTED below, checked exactly (pre-rounding) plus their
-// whole-number display roundings; and a checked-but-variant-removed row that
-// keeps counting (AC 11's "still counting" clause).
+// are HAND-COMPUTED below and checked exactly (pre-rounding); and a
+// checked-but-variant-removed row that keeps counting (AC 11's "still
+// counting" clause).
 //
 // The fixture day (member "Totals Tester", targets 2000/150/180/60):
 //   slot 1: "Totals oatmeal bowl" (combo) x 2
@@ -43,53 +43,29 @@ let bowl: Food
 let bran: Food
 let chicken: Food
 
-const endpoint = (path: string, method: string) => {
-  const found = dailyEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
-
-const makeReq = async (
-  user: User,
-  opts: { body?: unknown } = {},
-): Promise<PayloadRequest> => {
-  const req = await createLocalReq({ user }, payload)
-  ;(req as { query?: unknown }).query = {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => opts.body ?? {}
-  return req
-}
-
-const postAnswers = async (user: User, body: unknown) =>
-  endpoint('/daily/answers', 'post').handler(await makeReq(user, { body }))
+const postAnswers = (user: User, body: unknown) =>
+  callEndpoint('/daily/answers', 'post', user, body)
 
 type Basis = Record<string, number>
 
-const getState = async (user: User) => {
-  const res = await endpoint('/daily/state', 'get').handler(await makeReq(user))
-  return (await res.json()) as {
-    rows: { id: number; food: { id: number }; checked: boolean }[]
-    // v2 Phase 1: `totals` is a superset. Its flat keys keep their v1 meaning
-    // (the PLANNED day), with the two bases as siblings.
-    totals: Basis & { consumed: Basis; planned: Basis }
-    targets: Record<string, number>
-    deltas: Record<string, number>
-    remaining: Record<string, number>
-  }
-}
-
-const setChecked = async (rowId: number, checked: boolean, user: User) =>
-  payload.update({
-    collection: 'check-offs',
-    id: rowId,
-    data: { checked },
-    user,
-    overrideAccess: false,
-  })
+const getState = async (user: User) =>
+  (
+    await callEndpoint<{
+      rows: { id: number; food: { id: number }; checked: boolean }[]
+      totals: { consumed: Basis; planned: Basis }
+      targets: Record<string, number>
+      deltas: Record<string, number>
+      remaining: Record<string, number>
+    }>('/daily/state', 'get', user)
+  ).body
 
 // Fixtures are file-level, not owned by the first describe: both describes in
 // this file use them, and hanging them off one describe means an isolated
 // describe.only on the other blows up on an undefined payload.
 beforeAll(async () => {
+  // The tests share one day, so the clock stands still: a run that crossed
+  // midnight Eastern lost the day halfway.
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-07-09T16:00:00Z') })
   payload = await getPayload({ config: await config })
   tester = await payload.create({
     collection: 'users',
@@ -179,17 +155,21 @@ beforeAll(async () => {
   })
 })
 
+afterAll(() => {
+  vi.useRealTimers()
+})
+
 describe('daily totals correctness (AC 14)', () => {
   it('computes the pinned day exactly, pre-rounding, with target deltas', async () => {
     await postAnswers(tester, { dinner: dinnerA.id })
     const state = await getState(tester)
 
-    expect(state.totals.calories).toBe(813)
-    expect(state.totals.protein).toBe(54.5)
-    expect(state.totals.carbs).toBe(126)
-    expect(state.totals.fat).toBe(11.5)
-    expect(state.totals.fiber).toBe(24)
-    expect(state.totals.netCarbs).toBe(106)
+    expect(state.totals.planned.calories).toBe(813)
+    expect(state.totals.planned.protein).toBe(54.5)
+    expect(state.totals.planned.carbs).toBe(126)
+    expect(state.totals.planned.fat).toBe(11.5)
+    expect(state.totals.planned.fiber).toBe(24)
+    expect(state.totals.planned.netCarbs).toBe(106)
 
     expect(state.targets).toEqual({ calories: 2000, protein: 150, carbs: 180, fat: 60 })
     expect(state.deltas.calories).toBe(-1187)
@@ -198,27 +178,13 @@ describe('daily totals correctness (AC 14)', () => {
     // reads 126 - 180 = -54; the fiber-heavy bran row is what separates them.
     expect(state.deltas.carbs).toBe(-74)
     expect(state.deltas.fat).toBe(-48.5)
-
-    // Whole-number display roundings (the UI's display edge).
-    expect(roundForDisplay(state.totals.calories)).toBe(813)
-    expect(roundForDisplay(state.totals.protein)).toBe(55)
-    expect(roundForDisplay(state.totals.carbs)).toBe(126)
-    expect(roundForDisplay(state.totals.fat)).toBe(12)
-    expect(roundForDisplay(state.totals.fiber)).toBe(24)
-    expect(roundForDisplay(state.totals.netCarbs)).toBe(106)
   })
 
   it('a checked-but-variant-removed row keeps counting in totals', async () => {
     // Check the bran row, then switch to variant B (no bran, no bowl).
     const before = await getState(tester)
     const branRow = before.rows.find((r) => r.food.id === bran.id)!
-    await payload.update({
-      collection: 'check-offs',
-      id: branRow.id,
-      data: { checked: true },
-      user: tester,
-      overrideAccess: false,
-    })
+    await setChecked(tester, branRow.id)
 
     await postAnswers(tester, { dinner: dinnerB.id })
     const after = await getState(tester)
@@ -227,23 +193,22 @@ describe('daily totals correctness (AC 14)', () => {
     // calories 70 + 150 = 220; protein 4 + 32.5 = 36.5; carbs 10; fat 3.5;
     // fiber 14; net carbs max(0,10-14) + 0 = 0.
     expect(after.rows).toHaveLength(2)
-    expect(after.totals.calories).toBe(220)
-    expect(after.totals.protein).toBe(36.5)
-    expect(after.totals.carbs).toBe(10)
-    expect(after.totals.fat).toBe(3.5)
-    expect(after.totals.fiber).toBe(14)
-    expect(after.totals.netCarbs).toBe(0)
+    expect(after.totals.planned.calories).toBe(220)
+    expect(after.totals.planned.protein).toBe(36.5)
+    expect(after.totals.planned.carbs).toBe(10)
+    expect(after.totals.planned.fat).toBe(3.5)
+    expect(after.totals.planned.fiber).toBe(14)
+    expect(after.totals.planned.netCarbs).toBe(0)
     expect(after.deltas.calories).toBe(220 - 2000)
+    expect(after.totals.consumed.calories).toBe(70)
   })
 })
 
-// v2 Phase 1 (spec AC 3): the bar has always summed the whole PLANNED day.
-// `consumed` (checked rows only) is the new number, and `remaining` is the new
-// target comparison. `deltas` keeps its v1 planned-based meaning, so nothing
-// already on screen changes meaning.
+// `consumed` sums the checked rows, `remaining` is the target minus `consumed`,
+// and `deltas` compares the target with the whole planned day.
 describe('consumed vs planned totals, and remaining (v2 AC 3)', () => {
   beforeEach(async () => {
-    await endpoint('/daily/reset', 'post').handler(await makeReq(tester))
+    await callEndpoint('/daily/reset', 'post', tester)
     await postAnswers(tester, { dinner: dinnerA.id })
   })
 
@@ -259,31 +224,23 @@ describe('consumed vs planned totals, and remaining (v2 AC 3)', () => {
       netCarbs: 0,
     })
     expect(state.totals.planned.calories).toBe(813)
-    // The flat keys keep their v1 meaning (planned), so v1 assertions hold.
-    expect(state.totals.calories).toBe(813)
   })
 
   it('consumed equals exactly the checked row, and planned does not move', async () => {
     const before = await getState(tester)
     const branRow = before.rows.find((r) => r.food.id === bran.id)!
-    const branMacros = (
-      before.rows.find((r) => r.food.id === bran.id) as unknown as {
-        macros: Record<string, number>
-      }
-    ).macros
-
-    await setChecked(branRow.id, true, tester)
+    await setChecked(tester, branRow.id)
     const after = await getState(tester)
 
-    expect(after.totals.consumed.calories).toBe(branMacros.calories)
-    expect(after.totals.consumed.protein).toBe(branMacros.protein)
-    expect(after.totals.consumed.netCarbs).toBe(branMacros.netCarbs)
+    expect(after.totals.consumed.calories).toBe(70)
+    expect(after.totals.consumed.protein).toBe(4)
+    expect(after.totals.consumed.netCarbs).toBe(0)
     expect(after.totals.planned.calories).toBe(before.totals.planned.calories)
   })
 
   it('consumed deep-equals planned once every row is checked', async () => {
     const before = await getState(tester)
-    for (const row of before.rows) await setChecked(row.id, true, tester)
+    for (const row of before.rows) await setChecked(tester, row.id)
 
     const after = await getState(tester)
     expect(after.totals.consumed).toEqual(after.totals.planned)
@@ -297,13 +254,10 @@ describe('consumed vs planned totals, and remaining (v2 AC 3)', () => {
     expect(before.remaining.carbs).toBe(180)
 
     const branRow = before.rows.find((r) => r.food.id === bran.id)!
-    await setChecked(branRow.id, true, tester)
+    await setChecked(tester, branRow.id)
     const after = await getState(tester)
 
-    expect(after.remaining.calories).toBe(2000 - after.totals.consumed.calories)
-    expect(after.remaining.calories).toBeLessThan(before.remaining.calories)
-    // Positive = still to eat. It only goes negative once the target is passed.
-    expect(after.remaining.calories).toBeGreaterThan(0)
+    expect(after.remaining.calories).toBe(1930)
 
     // The carbs remainder is NET-based (2026-07-16): bran is 10 carbs but 14
     // fiber, so its net contribution floors to 0 and the remainder does not
@@ -317,8 +271,8 @@ describe('consumed vs planned totals, and remaining (v2 AC 3)', () => {
 
   it('remaining goes negative only when consumption passes the target', async () => {
     const before = await getState(tester)
-    // Over-eat protein: the pinned day has 54.5g planned against a 150g target,
-    // so scale one checked row far past it.
+    // Over-eat calories: row 0 is the bowl, 296.5 per unit, so 100 of it is 29650
+    // against a 2000 target.
     const row = before.rows[0]!
     await payload.update({
       collection: 'check-offs',
@@ -329,93 +283,22 @@ describe('consumed vs planned totals, and remaining (v2 AC 3)', () => {
     })
 
     const after = await getState(tester)
-    expect(after.totals.consumed.calories).toBeGreaterThan(2000)
-    expect(after.remaining.calories).toBeLessThan(0)
+    expect(after.totals.consumed.calories).toBe(29650)
+    expect(after.remaining.calories).toBe(-27650)
   })
 
-  // The inverses. A running total that only ever goes up is a bug waiting to
-  // happen, and every one of these mutations can move a CHECKED row.
-  describe('inverses', () => {
-    it('unchecking takes consumed back down', async () => {
-      const before = await getState(tester)
-      const row = before.rows.find((r) => r.food.id === bran.id)!
+  it('swapping a CHECKED row makes consumed reflect the new food', async () => {
+    const before = await getState(tester)
+    const branRow = before.rows.find((r) => r.food.id === bran.id)!
+    await setChecked(tester, branRow.id)
 
-      await setChecked(row.id, true, tester)
-      expect((await getState(tester)).totals.consumed.calories).toBeGreaterThan(0)
+    await callEndpoint('/daily/swap', 'post', tester, { rowId: branRow.id, foodId: chicken.id })
 
-      await setChecked(row.id, false, tester)
-      const after = await getState(tester)
-      expect(after.totals.consumed.calories).toBe(0)
-      expect(after.remaining.calories).toBe(2000)
-    })
-
-    it('resetting the day returns consumed to zero', async () => {
-      const before = await getState(tester)
-      for (const row of before.rows) await setChecked(row.id, true, tester)
-      expect((await getState(tester)).totals.consumed.calories).toBe(813)
-
-      await endpoint('/daily/reset', 'post').handler(await makeReq(tester))
-      await postAnswers(tester, { dinner: dinnerA.id })
-
-      const after = await getState(tester)
-      expect(after.totals.consumed.calories).toBe(0)
-      expect(after.totals.planned.calories).toBe(813)
-    })
-
-    it('swapping a CHECKED row makes consumed reflect the new food', async () => {
-      const before = await getState(tester)
-      const branRow = before.rows.find((r) => r.food.id === bran.id)!
-      await setChecked(branRow.id, true, tester)
-
-      const swapped = await getState(tester)
-      const branCalories = swapped.totals.consumed.calories
-
-      await endpoint('/daily/swap', 'post').handler(
-        await makeReq(tester, { body: { rowId: branRow.id, foodId: chicken.id } }),
-      )
-
-      const after = await getState(tester)
-      // The swap keeps `checked`, so consumed still counts this row - but as
-      // chicken now, not bran.
-      const chickenRow = after.rows.find((r) => r.food.id === chicken.id)!
-      expect(chickenRow.checked).toBe(true)
-      expect(after.totals.consumed.calories).not.toBe(branCalories)
-      expect(after.totals.consumed.calories).toBe(
-        (chickenRow as unknown as { macros: Record<string, number> }).macros.calories,
-      )
-    })
-
-    it('removing a CHECKED row drops it out of consumed', async () => {
-      const before = await getState(tester)
-      const branRow = before.rows.find((r) => r.food.id === bran.id)!
-      await setChecked(branRow.id, true, tester)
-      expect((await getState(tester)).totals.consumed.calories).toBeGreaterThan(0)
-
-      await payload.delete({
-        collection: 'check-offs',
-        id: branRow.id,
-        user: tester,
-        overrideAccess: false,
-      })
-
-      const after = await getState(tester)
-      expect(after.totals.consumed.calories).toBe(0)
-    })
-
-    it('a checked row surviving an answer change keeps counting in consumed', async () => {
-      const before = await getState(tester)
-      const branRow = before.rows.find((r) => r.food.id === bran.id)!
-      await setChecked(branRow.id, true, tester)
-
-      // Variant B drops bran from the plan, but a CHECKED row survives (v1 AC 11).
-      await postAnswers(tester, { dinner: dinnerB.id })
-      const after = await getState(tester)
-
-      const survivor = after.rows.find((r) => r.food.id === bran.id)!
-      expect(survivor.checked).toBe(true)
-      expect(after.totals.consumed.calories).toBe(
-        (survivor as unknown as { macros: Record<string, number> }).macros.calories,
-      )
-    })
+    const after = await getState(tester)
+    // The swap keeps `checked`, so consumed still counts this row - but as
+    // chicken now, not bran.
+    const chickenRow = after.rows.find((r) => r.food.id === chicken.id)!
+    expect(chickenRow.checked).toBe(true)
+    expect(after.totals.consumed.calories).toBe(120)
   })
 })

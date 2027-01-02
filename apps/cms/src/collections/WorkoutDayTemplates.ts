@@ -1,5 +1,7 @@
 import { APIError, type CollectionConfig } from 'payload'
 
+import { listUses } from '../lib/listUses'
+
 // A day template is shared across week programs (the sheet's C/D weeks reuse
 // A/B's templates verbatim); the set/rep scheme lives on the program, never
 // here. Exercise order is the array order.
@@ -35,7 +37,7 @@ export const WorkoutDayTemplates: CollectionConfig = {
         ])
         const parts: string[] = []
         if (programs.docs.length > 0) {
-          parts.push(`week programs: ${programs.docs.map((d) => `"${d.name}"`).join(', ')}`)
+          parts.push(`week programs: ${listUses(programs.totalDocs, programs.docs.map((d) => d.name))}`)
         }
         if (logs.docs.length > 0) {
           parts.push('logged workout sessions')

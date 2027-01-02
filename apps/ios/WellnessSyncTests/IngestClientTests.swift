@@ -79,8 +79,7 @@ struct IngestClientTests {
         let badWeight = IngestPayload(samples: [WeightSample(startDate: Date(timeIntervalSince1970: 0), kilograms: .nan)])
         let badEnergy = IngestPayload(
             samples: [],
-            dailyTotals: [DailyTotal(dayStart: Date(timeIntervalSince1970: 0), activeEnergyKcal: .infinity, steps: nil)],
-            timeZone: "UTC"
+            dailyTotals: [DailyTotal(dayStart: Date(timeIntervalSince1970: 0), activeEnergyKcal: .infinity, steps: nil)]
         )
 
         #expect(throws: (any Error).self) {

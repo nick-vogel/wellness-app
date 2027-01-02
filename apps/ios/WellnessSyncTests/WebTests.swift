@@ -43,19 +43,19 @@ struct WebTests {
         #expect(SiteNavigation.isSignedInPage(URL(string: "https://health.example.org\(path)")!) == signedIn)
     }
 
-    @Test func aTokenReplyGivesTheToken() throws {
+    @Test func aTokenReplyFromAServerThatNamesNoMemberStillGivesTheToken() throws {
         let reply: [String: Any] = ["status": 201, "token": InMemoryTokenStore.wellFormed]
 
-        #expect(try syncToken(fromIssueReply: reply) == InMemoryTokenStore.wellFormed)
+        #expect(try issuedToken(fromReply: reply) == IssuedToken(token: InMemoryTokenStore.wellFormed, member: nil))
     }
 
     @Test func aTokenReplyFromASignedOutPageSaysSo() {
-        #expect(throws: TokenIssueError.signedOut) { try syncToken(fromIssueReply: ["status": 401]) }
+        #expect(throws: TokenIssueError.signedOut) { try issuedToken(fromReply: ["status": 401]) }
     }
 
     @Test func aReplyWithNoWellFormedTokenIsRefused() {
-        #expect(throws: TokenIssueError.unexpected) { try syncToken(fromIssueReply: ["status": 500]) }
-        #expect(throws: TokenIssueError.unexpected) { try syncToken(fromIssueReply: ["status": 201, "token": "abc"]) }
-        #expect(throws: TokenIssueError.unexpected) { try syncToken(fromIssueReply: nil) }
+        #expect(throws: TokenIssueError.unexpected) { try issuedToken(fromReply: ["status": 500]) }
+        #expect(throws: TokenIssueError.unexpected) { try issuedToken(fromReply: ["status": 201, "token": "abc"]) }
+        #expect(throws: TokenIssueError.unexpected) { try issuedToken(fromReply: nil) }
     }
 }

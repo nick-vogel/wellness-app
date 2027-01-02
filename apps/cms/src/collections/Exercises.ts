@@ -1,5 +1,7 @@
 import { APIError, type CollectionConfig } from 'payload'
 
+import { listUses } from '../lib/listUses'
+
 export const Exercises: CollectionConfig = {
   slug: 'exercises',
   admin: {
@@ -33,7 +35,7 @@ export const Exercises: CollectionConfig = {
         ])
         const parts: string[] = []
         if (templates.docs.length > 0) {
-          parts.push(`day templates: ${templates.docs.map((d) => `"${d.name}"`).join(', ')}`)
+          parts.push(`day templates: ${listUses(templates.totalDocs, templates.docs.map((d) => d.name))}`)
         }
         if (logs.docs.length > 0) {
           parts.push('logged workout sessions')

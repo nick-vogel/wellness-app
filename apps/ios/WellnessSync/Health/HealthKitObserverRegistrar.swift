@@ -18,10 +18,10 @@ final class HealthKitObserverRegistrar: ObserverRegistrar, Sendable {
     }
 
     func registerObserver(
-        for types: [ObservedHealthType],
+        for types: [HKQuantityTypeIdentifier],
         updateHandler: @escaping @Sendable ((any Error)?, @escaping @Sendable () -> Void) -> Void
     ) {
-        let descriptors = types.map { HKQueryDescriptor(sampleType: $0.sampleType, predicate: nil) }
+        let descriptors = types.map { HKQueryDescriptor(sampleType: HKQuantityType($0), predicate: nil) }
         let query = HKObserverQuery(queryDescriptors: descriptors) { _, _, completionHandler, error in
             // HKObserverQueryCompletionHandler lacks NS_SWIFT_SENDABLE in the
             // iOS 27.2 SDK header, although Apple's docs require calling it
@@ -29,14 +29,7 @@ final class HealthKitObserverRegistrar: ObserverRegistrar, Sendable {
             nonisolated(unsafe) let finish = completionHandler
             updateHandler(error) { finish() }
         }
-        let previous = activeQuery.withLock { current -> HKObserverQuery? in
-            let old = current
-            current = query
-            return old
-        }
-        if let previous {
-            store.stop(previous)
-        }
+        activeQuery.withLock { $0 = query }
         store.execute(query)
     }
 
@@ -51,28 +44,9 @@ final class HealthKitObserverRegistrar: ObserverRegistrar, Sendable {
     }
 
     func enableBackgroundDelivery(
-        for type: ObservedHealthType,
-        frequency: BackgroundDeliveryFrequency
+        for type: HKQuantityTypeIdentifier,
+        frequency: HKUpdateFrequency
     ) async throws {
-        try await store.enableBackgroundDelivery(for: type.sampleType, frequency: frequency.hkFrequency)
-    }
-}
-
-private extension ObservedHealthType {
-    var sampleType: HKQuantityType {
-        switch self {
-        case .bodyMass: HKQuantityType(.bodyMass)
-        case .activeEnergyBurned: HKQuantityType(.activeEnergyBurned)
-        case .stepCount: HKQuantityType(.stepCount)
-        }
-    }
-}
-
-private extension BackgroundDeliveryFrequency {
-    var hkFrequency: HKUpdateFrequency {
-        switch self {
-        case .immediate: .immediate
-        case .hourly: .hourly
-        }
+        try await store.enableBackgroundDelivery(for: HKQuantityType(type), frequency: frequency)
     }
 }

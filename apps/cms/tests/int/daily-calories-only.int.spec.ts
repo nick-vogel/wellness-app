@@ -1,11 +1,11 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, beforeEach, expect } from 'vitest'
 import type { CheckOff, Dinner, Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
-import { todayInHousehold } from '@/lib/day'
+import { rowsToday, setChecked, setMode, today } from './helpers/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // wellness#50: a member in calories-only mode gets a blank log instead of a
 // generated plan. The server decides which rows are on the day and every
@@ -30,7 +30,6 @@ let bowl: Dinner
 let toast: Food
 let rice: Food
 let steak: Food
-let today: string
 
 type StateRow = {
   id: number
@@ -51,75 +50,26 @@ type State = {
   suggestion: unknown
   noTemplate: unknown
   rows: StateRow[]
-  totals: Totals & { consumed: Totals; planned: Totals }
+  totals: { consumed: Totals; planned: Totals }
   remaining: Totals
 }
 
-const endpoint = (path: string, method: string) => {
-  const found = dailyEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
+const getState = async (user: User) =>
+  (await callEndpoint<State>('/daily/state', 'get', user)).body
 
-const makeReq = async (user: User, body?: unknown): Promise<PayloadRequest> => {
-  const req = await createLocalReq({ user }, payload)
-  ;(req as { query?: unknown }).query = {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => body ?? {}
-  return req
-}
+const add = (user: User, body: unknown) =>
+  callEndpoint<{ id?: number; error?: string }>('/daily/add', 'post', user, body)
 
-const getState = async (user: User): Promise<State> => {
-  const res = await endpoint('/daily/state', 'get').handler(await makeReq(user))
-  return (await res.json()) as State
-}
+const postAnswers = (user: User, body: unknown) =>
+  callEndpoint<{ error?: string }>('/daily/answers', 'post', user, body)
 
-const add = async (user: User, body: unknown) => {
-  const res = await endpoint('/daily/add', 'post').handler(await makeReq(user, body))
-  return { status: res.status, body: (await res.json()) as { id?: number; error?: string } }
-}
+const setAmount = (user: User, body: unknown) =>
+  callEndpoint('/daily/amount', 'post', user, body)
 
-const postAnswers = async (user: User, body: unknown) => {
-  const res = await endpoint('/daily/answers', 'post').handler(await makeReq(user, body))
-  return { status: res.status, body: (await res.json()) as { error?: string } }
-}
+const swap = (user: User, body: unknown) =>
+  callEndpoint<{ error?: string }>('/daily/swap', 'post', user, body)
 
-const setAmount = async (user: User, body: unknown) =>
-  endpoint('/daily/amount', 'post').handler(await makeReq(user, body))
-
-const swap = async (user: User, body: unknown) => {
-  const res = await endpoint('/daily/swap', 'post').handler(await makeReq(user, body))
-  return { status: res.status, body: (await res.json()) as { error?: string } }
-}
-
-const reset = async (user: User) => endpoint('/daily/reset', 'post').handler(await makeReq(user))
-
-// createLocalReq carries the user object the test passes, so a mode change
-// is only seen by a request built from a re-read user (the passkey strategy
-// re-reads the user on every real request).
-const setMode = async (user: User, trackingMode: 'macros' | 'calories'): Promise<User> => {
-  await payload.update({ collection: 'users', id: user.id, data: { trackingMode } })
-  return payload.findByID({ collection: 'users', id: user.id, depth: 0 })
-}
-
-const check = async (user: User, rowId: number) =>
-  payload.update({
-    collection: 'check-offs',
-    id: rowId,
-    data: { checked: true },
-    user,
-    overrideAccess: false,
-  })
-
-const storedRows = async (user: User): Promise<CheckOff[]> =>
-  (
-    await payload.find({
-      collection: 'check-offs',
-      where: { and: [{ member: { equals: user.id } }, { date: { equals: today } }] },
-      sort: 'id',
-      depth: 0,
-      limit: 100,
-    })
-  ).docs
+const reset = (user: User) => callEndpoint('/daily/reset', 'post', user)
 
 const snapshot = (rows: CheckOff[]) =>
   rows.map((row) => ({
@@ -205,9 +155,6 @@ beforeAll(async () => {
       ],
     },
   })
-
-  const settings = await payload.findGlobal({ slug: 'household-settings' })
-  today = todayInHousehold(settings.timezone ?? 'America/New_York')
 })
 
 beforeEach(async () => {
@@ -222,13 +169,12 @@ beforeEach(async () => {
 describe('the calories-only day (wellness#50)', () => {
   it('calories mode returns only checked rows, and every total is the checked rows\' calories', async () => {
     const day = await generateMacrosDay(alex)
-    await check(alex, rowFor(day, rice).id)
+    await setChecked(alex, rowFor(day, rice).id)
     alex = await setMode(alex, 'calories')
 
     const state = await getState(alex)
     expect(state.mode).toBe('calories')
     expect(state.rows.map((row) => row.food.id)).toEqual([rice.id])
-    expect(state.totals.calories).toBe(200)
     expect(state.totals.planned.calories).toBe(200)
     expect(state.totals.consumed.calories).toBe(200)
     expect(state.remaining.calories).toBe(1800)
@@ -236,14 +182,13 @@ describe('the calories-only day (wellness#50)', () => {
 
   it('a food added in calories mode counts as eaten at once', async () => {
     const day = await generateMacrosDay(alex)
-    await check(alex, rowFor(day, rice).id)
+    await setChecked(alex, rowFor(day, rice).id)
     alex = await setMode(alex, 'calories')
 
-    expect((await add(alex, { foodId: toast.id, qty: 1 })).status).toBe(200)
+    expect((await add(alex, { foodId: toast.id, amount: 1, unit: 'servings' })).status).toBe(200)
 
     const state = await getState(alex)
     expect(state.rows).toHaveLength(2)
-    expect(state.totals.calories).toBe(300)
     expect(state.totals.planned.calories).toBe(300)
     expect(state.totals.consumed.calories).toBe(300)
   })
@@ -265,8 +210,8 @@ describe('the calories-only day (wellness#50)', () => {
 
   it('a calories-mode state read never regenerates, even when the stamp is stale', async () => {
     const day = await generateMacrosDay(alex)
-    await check(alex, rowFor(day, rice).id)
-    const before = snapshot(await storedRows(alex))
+    await setChecked(alex, rowFor(day, rice).id)
+    const before = snapshot(await rowsToday(alex))
 
     // A new dinner with NO state read after it: the stamp is now stale, and a
     // macros read would regenerate to the pizza template.
@@ -275,21 +220,21 @@ describe('the calories-only day (wellness#50)', () => {
     await getState(alex)
     await getState(alex)
 
-    expect(snapshot(await storedRows(alex))).toEqual(before)
+    expect(snapshot(await rowsToday(alex))).toEqual(before)
   })
 
   it('switching back to macros restores the unchanged plan plus the logged rows', async () => {
     const day = await generateMacrosDay(alex)
-    await check(alex, rowFor(day, rice).id)
-    const plan = snapshot(await storedRows(alex))
+    await setChecked(alex, rowFor(day, rice).id)
+    const plan = snapshot(await rowsToday(alex))
 
     alex = await setMode(alex, 'calories')
-    const logged = await add(alex, { foodId: toast.id, qty: 1 })
+    const logged = await add(alex, { foodId: toast.id, amount: 1, unit: 'servings' })
     alex = await setMode(alex, 'macros')
 
     const state = await getState(alex)
     expect(state.mode).toBe('macros')
-    const stored = snapshot(await storedRows(alex))
+    const stored = snapshot(await rowsToday(alex))
     expect(stored.slice(0, plan.length)).toEqual(plan)
     expect(stored.slice(plan.length)).toEqual([
       { id: logged.body.id, mealSlot: null, food: toast.id, qty: 1, checked: true },
@@ -301,7 +246,7 @@ describe('the calories-only day (wellness#50)', () => {
 
   it('a logged row\'s mealSlot is null in the state payload, not the string "null"', async () => {
     alex = await setMode(alex, 'calories')
-    const logged = await add(alex, { foodId: toast.id, qty: 1 })
+    const logged = await add(alex, { foodId: toast.id, amount: 1, unit: 'servings' })
     alex = await setMode(alex, 'macros')
 
     const row = (await getState(alex)).rows.find((r) => r.id === logged.body.id)!
@@ -311,7 +256,7 @@ describe('the calories-only day (wellness#50)', () => {
   it('logging a food already on the hidden plan creates its own row and leaves the plan row\'s qty alone', async () => {
     await generateMacrosDay(alex)
     alex = await setMode(alex, 'calories')
-    await add(alex, { foodId: rice.id, qty: 1 })
+    await add(alex, { foodId: rice.id, amount: 1, unit: 'servings' })
     alex = await setMode(alex, 'macros')
 
     const riceRows = (await getState(alex)).rows.filter((row) => row.food.id === rice.id)
@@ -323,19 +268,18 @@ describe('the calories-only day (wellness#50)', () => {
 
   it('the same food logged twice is two rows and counts twice', async () => {
     alex = await setMode(alex, 'calories')
-    await add(alex, { foodId: toast.id, qty: 1 })
-    await add(alex, { foodId: toast.id, qty: 1 })
+    await add(alex, { foodId: toast.id, amount: 1, unit: 'servings' })
+    await add(alex, { foodId: toast.id, amount: 1, unit: 'servings' })
 
     const state = await getState(alex)
     expect(state.rows).toHaveLength(2)
-    expect(state.totals.calories).toBe(200)
     expect(state.totals.planned.calories).toBe(200)
     expect(state.totals.consumed.calories).toBe(200)
   })
 
   it('calories mode ignores a meal slot in the add body', async () => {
     alex = await setMode(alex, 'calories')
-    const res = await add(alex, { mealSlot: '3', foodId: steak.id, qty: 1 })
+    const res = await add(alex, { mealSlot: '3', foodId: steak.id, amount: 1, unit: 'servings' })
     expect(res.status).toBe(200)
 
     const row = await payload.findByID({ collection: 'check-offs', id: res.body.id!, depth: 0 })
@@ -344,9 +288,9 @@ describe('the calories-only day (wellness#50)', () => {
 
   it('the calorie log keeps the order rows were added after one of them is edited', async () => {
     alex = await setMode(alex, 'calories')
-    const a = await add(alex, { foodId: toast.id, qty: 1 })
-    const b = await add(alex, { foodId: rice.id, qty: 1 })
-    const c = await add(alex, { foodId: steak.id, qty: 1 })
+    const a = await add(alex, { foodId: toast.id, amount: 1, unit: 'servings' })
+    const b = await add(alex, { foodId: rice.id, amount: 1, unit: 'servings' })
+    const c = await add(alex, { foodId: steak.id, amount: 1, unit: 'servings' })
     await setAmount(alex, { rowId: a.body.id, amount: 3, unit: 'servings' })
 
     const state = await getState(alex)
@@ -358,10 +302,10 @@ describe('the calories-only day (wellness#50)', () => {
     const day = await getState(alex)
     const eaten = rowFor(day, rice)
     const hidden = rowFor(day, steak)
-    await check(alex, eaten.id)
+    await setChecked(alex, eaten.id)
     const hiddenAsPlanned = { id: hidden.id, mealSlot: '2', food: steak.id, qty: 1, checked: false }
     const storedRow = async (id: number) =>
-      snapshot(await storedRows(alex)).find((row) => row.id === id)
+      snapshot(await rowsToday(alex)).find((row) => row.id === id)
     expect(await storedRow(hidden.id)).toEqual(hiddenAsPlanned)
     alex = await setMode(alex, 'calories')
 
@@ -377,7 +321,7 @@ describe('the calories-only day (wellness#50)', () => {
     expect(await storedRow(hidden.id)).toEqual(hiddenAsPlanned)
     const log = await getState(alex)
     expect(log.rows.map((row) => row.id)).toEqual([eaten.id])
-    expect(log.totals.calories).toBe(400)
+    expect(log.totals.planned.calories).toBe(400)
 
     await setAmount(alex, { rowId: eaten.id, amount: 2, unit: 'servings' })
     expect((await swap(alex, { rowId: eaten.id, foodId: rice.id })).status).toBe(200)
@@ -407,7 +351,7 @@ describe('the calories-only day (wellness#50)', () => {
     expect(samBefore.rows).toHaveLength(3)
 
     alex = await setMode(alex, 'calories')
-    await add(alex, { foodId: steak.id, qty: 1 })
+    await add(alex, { foodId: steak.id, amount: 1, unit: 'servings' })
     await getState(alex)
 
     expect(await getState(sam)).toEqual(samBefore)
@@ -419,10 +363,10 @@ describe('the done-for-today marker (wellness#50)', () => {
     await generateMacrosDay(alex)
     const dayBefore = await payload.find({
       collection: 'member-days',
-      where: { and: [{ member: { equals: alex.id } }, { date: { equals: today } }] },
+      where: { and: [{ member: { equals: alex.id } }, { date: { equals: today() } }] },
       depth: 0,
     })
-    const rowsBefore = snapshot(await storedRows(alex))
+    const rowsBefore = snapshot(await rowsToday(alex))
 
     expect((await postAnswers(alex, { loggedComplete: true })).status).toBe(200)
 
@@ -437,7 +381,7 @@ describe('the done-for-today marker (wellness#50)', () => {
     expect(dayAfter.dinner).toBe(dayBefore.docs[0]!.dinner)
     expect(dayAfter.gateAnswer ?? null).toBe(dayBefore.docs[0]!.gateAnswer ?? null)
     expect(dayAfter.generatedFor).toEqual(dayBefore.docs[0]!.generatedFor)
-    expect(snapshot(await storedRows(alex))).toEqual(rowsBefore)
+    expect(snapshot(await rowsToday(alex))).toEqual(rowsBefore)
   })
 
   it('a marked day can be unmarked', async () => {
@@ -471,7 +415,7 @@ describe('the done-for-today marker (wellness#50)', () => {
 
   it('resetting the day clears the marker along with every logged row', async () => {
     alex = await setMode(alex, 'calories')
-    await add(alex, { foodId: toast.id, qty: 1 })
+    await add(alex, { foodId: toast.id, amount: 1, unit: 'servings' })
     await postAnswers(alex, { dinner: tacos.id, loggedComplete: true })
 
     alex = await setMode(alex, 'macros')
@@ -480,7 +424,7 @@ describe('the done-for-today marker (wellness#50)', () => {
     alex = await setMode(alex, 'calories')
     const state = await getState(alex)
     expect(state.rows).toEqual([])
-    expect(state.totals.calories).toBe(0)
+    expect(state.totals.planned.calories).toBe(0)
     expect(state.myDay).toMatchObject({ loggedComplete: false })
     expect(state.myDay?.dinner?.id).toBe(tacos.id)
   })

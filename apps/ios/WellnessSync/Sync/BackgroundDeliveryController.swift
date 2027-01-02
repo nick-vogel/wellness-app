@@ -1,32 +1,22 @@
-import Foundation
+import HealthKit
+import OSLog
 import Synchronization
 
-enum ObservedHealthType: Equatable, Hashable, Sendable {
-    case bodyMass
-    case activeEnergyBurned
-    case stepCount
-}
-
-enum BackgroundDeliveryFrequency: Equatable, Sendable {
-    case immediate
-    case hourly
-}
-
 struct ObservedTypeRegistration: Equatable, Sendable {
-    let type: ObservedHealthType
-    let frequency: BackgroundDeliveryFrequency
+    let type: HKQuantityTypeIdentifier
+    let frequency: HKUpdateFrequency
 }
 
 protocol ObserverRegistrar: Sendable {
     var isHealthDataAvailable: Bool { get }
     func registerObserver(
-        for types: [ObservedHealthType],
+        for types: [HKQuantityTypeIdentifier],
         updateHandler: @escaping @Sendable ((any Error)?, @escaping @Sendable () -> Void) -> Void
     )
     func stopObserver()
     func enableBackgroundDelivery(
-        for type: ObservedHealthType,
-        frequency: BackgroundDeliveryFrequency
+        for type: HKQuantityTypeIdentifier,
+        frequency: HKUpdateFrequency
     ) async throws
 }
 
@@ -59,21 +49,6 @@ protocol BackgroundTaskAssertion: Sendable {
     ) -> @Sendable () -> Void
 }
 
-protocol SyncTrigger: Sendable {
-    func sync() async -> SyncOutcome
-    func cancelForBackgroundExpiration() async
-}
-
-protocol BackgroundDeliveryEnabling: Sendable {
-    @discardableResult
-    func start() -> Task<Void, Never>?
-    func activateAfterAuthorization() async
-    func ensureStartedIfAuthorized() async
-    func enableDelivery() async
-    @discardableResult
-    func syncOnOpen() -> Task<Void, Never>
-}
-
 /// Calls HealthKit's observer completion handler at most once from any thread,
 /// with a `deinit` backstop so a wake can never leave the handler uncalled.
 final class OnceCompletion: Sendable {
@@ -99,7 +74,7 @@ final class OnceCompletion: Sendable {
 /// Coordinates HealthKit observer query registration, background delivery
 /// enablement, exact-once completion handling, background task expiration,
 /// and unlock retry after a locked-device failure.
-final class BackgroundDeliveryController: BackgroundDeliveryEnabling, Sendable {
+final class BackgroundDeliveryController: Sendable {
     /// iOS caps `stepCount` at `.hourly` transparently (`HKHealthStore.h`).
     /// `activeEnergyBurned` also uses `.hourly` so frequent Apple Watch writes
     /// do not exhaust background wake budgets; `bodyMass` uses `.immediate`.
@@ -109,25 +84,34 @@ final class BackgroundDeliveryController: BackgroundDeliveryEnabling, Sendable {
         ObservedTypeRegistration(type: .stepCount, frequency: .hourly),
     ]
 
+    /// Type and error code only: an error's text could hold a health value.
+    private static let log = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "wellness",
+        category: "backgroundDelivery"
+    )
+
     private let registrar: any ObserverRegistrar
     private let backgroundTasks: any BackgroundTaskAssertion
-    private let trigger: any SyncTrigger
+    private let engine: SyncEngine
     private let statusStore: any SyncStatusStore
     private let authorizationStore: any AuthorizationRecordStore
+    private let logError: @Sendable (String) -> Void
     private let observerActive = Mutex(false)
 
     init(
         registrar: any ObserverRegistrar,
         backgroundTasks: any BackgroundTaskAssertion,
-        trigger: any SyncTrigger,
+        engine: SyncEngine,
         statusStore: any SyncStatusStore,
-        authorizationStore: any AuthorizationRecordStore
+        authorizationStore: any AuthorizationRecordStore,
+        logError: @escaping @Sendable (String) -> Void = { BackgroundDeliveryController.log.error("\($0, privacy: .public)") }
     ) {
         self.registrar = registrar
         self.backgroundTasks = backgroundTasks
-        self.trigger = trigger
+        self.engine = engine
         self.statusStore = statusStore
         self.authorizationStore = authorizationStore
+        self.logError = logError
     }
 
     /// Registers the observer query synchronously on launch once Health
@@ -177,12 +161,15 @@ final class BackgroundDeliveryController: BackgroundDeliveryEnabling, Sendable {
     }
 
     func enableDelivery() async {
-        guard registrar.isHealthDataAvailable else { return }
         for registration in Self.observedTypes {
-            try? await registrar.enableBackgroundDelivery(
-                for: registration.type,
-                frequency: registration.frequency
-            )
+            do {
+                try await registrar.enableBackgroundDelivery(
+                    for: registration.type,
+                    frequency: registration.frequency
+                )
+            } catch {
+                logError("Background delivery of \(registration.type.rawValue) was not enabled, error \((error as NSError).code)")
+            }
         }
     }
 
@@ -202,38 +189,13 @@ final class BackgroundDeliveryController: BackgroundDeliveryEnabling, Sendable {
         completion: @escaping @Sendable () -> Void
     ) -> Task<Void, Never>? {
         let once = OnceCompletion(completion)
-        if error != nil {
+        if let error {
+            logError("The Health observer query failed, error \((error as NSError).code)")
             once.call()
             return nil
         }
 
-        let wakeTask = Mutex<Task<Void, Never>?>(nil)
-        let expired = Mutex(false)
-        let endTaskRef = Mutex<(@Sendable () -> Void)?>(nil)
-
-        let endBackgroundTask = backgroundTasks.begin(name: "WellnessSync.backgroundDelivery") { [trigger] in
-            expired.withLock { $0 = true }
-            wakeTask.withLock { $0 }?.cancel()
-            Task { await trigger.cancelForBackgroundExpiration() }
-            once.call()
-            endTaskRef.withLock { $0 }?()
-        }
-        endTaskRef.withLock { $0 = endBackgroundTask }
-
-        let task = Task { [trigger] in
-            defer {
-                once.call()
-                endBackgroundTask()
-            }
-            guard !Task.isCancelled else { return }
-            _ = await trigger.sync()
-        }
-        let alreadyExpired = expired.withLock { $0 }
-        wakeTask.withLock { $0 = task }
-        if alreadyExpired {
-            task.cancel()
-        }
-        return task
+        return syncWithBackgroundTime(name: "WellnessSync.backgroundDelivery", onEnd: once.call)
     }
 
     /// Retries once the device unlocks if the last recorded sync failed because
@@ -245,32 +207,44 @@ final class BackgroundDeliveryController: BackgroundDeliveryEnabling, Sendable {
     }
 
     /// Asks for time to finish if the member leaves the app mid-sync. Suspended
-    /// instead, the sync would sit unfinished, and the next open would join it.
+    /// instead, the sync would sit unfinished, and the next open would wait on it.
     @discardableResult
     func syncOnOpen() -> Task<Void, Never> {
         syncWithBackgroundTime(name: "WellnessSync.open")
     }
 
-    private func syncWithBackgroundTime(name: String) -> Task<Void, Never> {
-        let syncTask = Mutex<Task<Void, Never>?>(nil)
-        let expired = Mutex(false)
+    /// `onEnd` runs before the background task ends, because iOS may suspend the
+    /// app after that. It can run twice: when the time runs out and when the sync ends.
+    private func syncWithBackgroundTime(
+        name: String,
+        onEnd: @escaping @Sendable () -> Void = {}
+    ) -> Task<Void, Never> {
+        let sync = Mutex<(task: Task<Void, Never>?, expired: Bool)>((nil, false))
         let endTaskRef = Mutex<(@Sendable () -> Void)?>(nil)
 
-        let endBackgroundTask = backgroundTasks.begin(name: name) { [trigger] in
-            expired.withLock { $0 = true }
-            syncTask.withLock { $0 }?.cancel()
-            Task { await trigger.cancelForBackgroundExpiration() }
+        let endBackgroundTask = backgroundTasks.begin(name: name) {
+            let task = sync.withLock { current -> Task<Void, Never>? in
+                current.expired = true
+                return current.task
+            }
+            task?.cancel()
+            onEnd()
             endTaskRef.withLock { $0 }?()
         }
         endTaskRef.withLock { $0 = endBackgroundTask }
 
-        let task = Task { [trigger] in
-            defer { endBackgroundTask() }
+        let task = Task { [engine] in
+            defer {
+                onEnd()
+                endBackgroundTask()
+            }
             guard !Task.isCancelled else { return }
-            _ = await trigger.sync()
+            _ = await engine.sync()
         }
-        let alreadyExpired = expired.withLock { $0 }
-        syncTask.withLock { $0 = task }
+        let alreadyExpired = sync.withLock { current -> Bool in
+            current.task = task
+            return current.expired
+        }
         if alreadyExpired {
             task.cancel()
         }

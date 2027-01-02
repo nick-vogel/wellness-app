@@ -2,6 +2,8 @@
 
 import { useState } from 'react'
 
+import { pathAfterSignIn } from '../lib/auth/pathAfterSignIn'
+
 // Replaces the built-in admin login view: with disableLocalStrategy the
 // email/password form is dead weight, so the admin runs the same passkey
 // ceremony as the site. Same-origin fetches; the admin lives on the cms.
@@ -28,7 +30,7 @@ export function PasskeyLoginView() {
         body: JSON.stringify({ response: assertion }),
       })
       if (!verifyRes.ok) throw new Error('sign-in was not accepted')
-      window.location.href = '/admin'
+      window.location.href = pathAfterSignIn(window.location.search)
     } catch {
       setError('Sign-in did not complete. Try again with your passkey.')
       setBusy(false)

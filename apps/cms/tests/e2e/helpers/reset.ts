@@ -1,9 +1,10 @@
-import type { Page } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import type { User } from '@/payload-types'
 
 import { api } from './api'
-import { signIn } from './auth'
-import { NAME_FIELD, TEARDOWN, matchingPrefix, type FixtureKind } from './teardown-order'
+import { enrollAndLand, signIn } from './auth'
+import { HOOK_TIMEOUT, PHONE } from './page'
+import { MEAL_TEARDOWN, matchingPrefix } from './teardown-order'
 
 // Reset and provision helpers. Every one of them goes through the REST API from
 // inside the page, so it runs as the signed-in member and gets exactly the
@@ -26,11 +27,6 @@ const list = <T,>(page: Page, path: string) => api<{ docs: T[] }>(page, path)
  * The signed-in caller's own row. `GET /api/users/me` answers `{user}` and
  * returns a null `user` when signed out, so this throws rather than letting a
  * helper build a `/api/users/undefined` URL and fail somewhere less obvious.
- *
- * **Exported, and preferred over the raw `me` helper in a spec.** `me` returns
- * `any` (it is a bare `page.evaluate` of `fetch(...).then(r => r.json())`), so a
- * lost session there surfaces as `Cannot read properties of null` at whatever
- * line first touches `user`. This one names the problem instead.
  */
 export const myUser = async (page: Page): Promise<User> => {
   const { user } = await api<{ user: User | null }>(page, '/api/users/me')
@@ -82,79 +78,60 @@ export const resetOwnDay = async (page: Page): Promise<void> => {
 }
 
 /**
- * The seeded dinner `provisionOwnDay` answers with by default.
+ * The seeded dinner `provisionOwnDay` answers with.
  *
- * A spec may assume the `global-setup` seed and nothing else (the independence
- * contract's rule 1). Tacos is the one dinner both seeded members are known to
- * have a template for, and that is exercised rather than assumed: z-daily-view
- * drives Alex through Tacos plus the gate, and drives Sam through the same pair
- * in her own context, each asserting that rows appear.
- *
- * Module-private on purpose. It is the DEFAULT, not a value a spec should pass
- * back in, and re-exporting it invites a spec to couple to the seed by name.
+ * Tacos is the one dinner both seeded members are known to have a template for,
+ * and that is exercised rather than assumed: daily-view drives Alex and Sam
+ * through Tacos plus the gate, each in their own context, and asserts that rows
+ * appear.
  */
 const SEEDED_DINNER = 'Tacos'
 
 /**
  * Puts the caller's day into the GENERATED state: dinner answered, gate
- * answered, and rows on screen.
- *
- * This is the precondition nearly every day-view assertion actually has, and the
- * one that used to be INHERITED from whichever spec happened to run earlier -
- * the coupling this whole phase exists to remove. z-scan's eight tests each open
- * on a day checkbox; none of them generated the day.
+ * answered "yes", and rows on screen. Nearly every day-view assertion needs it.
  *
  * It resets first, so it is idempotent: run it twice and the day is the same,
  * with no check-offs and no swaps left from an earlier test.
  *
  * Generation happens on the next `/daily/state` READ, not on the answer write,
  * so this reads the state itself. That both triggers the generation and proves
- * it: a day with no rows means no seeded template matches this member, this
- * dinner and this gate answer, and that diagnosis belongs here rather than in
- * whatever assertion the caller writes three lines later.
+ * it: a day with no rows means no seeded template matches this member and these
+ * answers, and that diagnosis belongs here rather than in whatever assertion the
+ * caller writes three lines later.
  *
  * It sets the caller's tracking mode to macros first: a generated day only
  * exists in macros mode, and a calories mode leaked from another spec would
  * otherwise surface below as "generated NO rows", which names the wrong cause.
  *
- * `alreadyReset` skips the leading reset for the one caller that has just run a
- * fixture teardown, which resets the day as ITS first act. Four HTTP round-trips
- * per test is not much, but the redundancy also reads as though one of the two
- * resets were load-bearing, and neither is once the other has run.
+ * `alreadyReset` skips the leading reset for a caller that has just run
+ * `deleteFixturesByPrefix`, which resets the day as ITS first act.
  */
 export const provisionOwnDay = async (
   page: Page,
-  {
-    dinner = SEEDED_DINNER,
-    gateAnswer = 'yes',
-    alreadyReset = false,
-  }: { dinner?: string; gateAnswer?: 'yes' | 'no'; alreadyReset?: boolean } = {},
+  { alreadyReset = false }: { alreadyReset?: boolean } = {},
 ): Promise<void> => {
   await setOwnTrackingMode(page, 'macros')
   if (!alreadyReset) await resetOwnDay(page)
 
   const { docs } = await list<{ id: number; name: string }>(
     page,
-    `/api/dinners?depth=0&limit=100&where[name][equals]=${encodeURIComponent(dinner)}`,
+    `/api/dinners?depth=0&limit=100&where[name][equals]=${encodeURIComponent(SEEDED_DINNER)}`,
   )
   if (docs.length === 0) {
-    throw new Error(
-      `provisionOwnDay: no dinner named "${dinner}". It has to be a SEEDED dinner, since a spec ` +
-        `may assume the seed and nothing else.`,
-    )
+    throw new Error(`provisionOwnDay: no dinner named "${SEEDED_DINNER}", which the seed creates.`)
   }
 
   await api(page, '/api/daily/answers', {
     method: 'POST',
-    body: JSON.stringify({ dinner: docs[0]!.id, gateAnswer }),
+    body: JSON.stringify({ dinner: docs[0]!.id, gateAnswer: 'yes' }),
   })
 
   const state = await api<{ rows: unknown[] }>(page, '/api/daily/state')
   if (state.rows.length === 0) {
     throw new Error(
-      `provisionOwnDay: answered "${dinner}" with gate "${gateAnswer}", but the day generated NO ` +
-        `rows. That means no seeded meal-day-template matches (this member, ${dinner}, ` +
-        `withGate=${gateAnswer === 'yes'}), so there is nothing for the caller to assert on.`,
+      `provisionOwnDay: answered "${SEEDED_DINNER}" with gate "yes", but the day generated NO rows. ` +
+        `No seeded meal-day-template matches this member and these answers.`,
     )
   }
 }
@@ -198,16 +175,6 @@ export const setOwnMacroTargets = async (page: Page, targets: MacroTargets): Pro
 }
 
 /**
- * Puts back a snapshot taken with `getOwnMacroTargets`.
- *
- * Capture the snapshot BEFORE the mutation and restore it in teardown that runs
- * even on failure. Reading the value in teardown and asserting it against
- * itself is a tautology, not a check.
- */
-export const restoreOwnMacroTargets = (page: Page, snapshot: MacroTargets): Promise<void> =>
-  setOwnMacroTargets(page, snapshot)
-
-/**
  * The caller's tracking mode (wellness#50), for capturing a baseline before
  * mutating it. A row with no stored mode reads as macros, as it does in the app.
  */
@@ -221,6 +188,74 @@ export const setOwnTrackingMode = async (page: Page, trackingMode: TrackingMode)
     method: 'PATCH',
     body: JSON.stringify({ trackingMode }),
   })
+}
+
+const NO_TARGETS: MacroTargets = { calories: null, protein: null, carbs: null, fat: null }
+
+/**
+ * Registers the hook pair that puts `email`'s targets and tracking mode back.
+ * Call it at the top of a file, or inside a `describe` for that block alone.
+ *
+ * It captures before any test runs, restores even when a test fails, and then
+ * reads the row back. `cleanup` runs after the restore on the same signed-in
+ * page, for whatever else the spec has to remove.
+ */
+export const restoreSettingsAfter = (
+  email: string,
+  cleanup?: (page: Page) => Promise<void>,
+): void => {
+  let before: { targets: MacroTargets; mode: TrackingMode } | undefined
+
+  const readSettings = async (page: Page) => ({
+    targets: (await getOwnMacroTargets(page)) ?? NO_TARGETS,
+    mode: await getOwnTrackingMode(page),
+  })
+
+  test.beforeAll(async ({ browser }) => {
+    test.setTimeout(HOOK_TIMEOUT)
+    const ctx = await browser.newContext({ viewport: PHONE })
+    before = await readSettings(await enrollAndLand(ctx, email))
+    await ctx.close()
+  })
+
+  test.afterAll(async ({ browser }) => {
+    test.setTimeout(HOOK_TIMEOUT)
+    // Playwright runs afterAll even when beforeAll threw.
+    if (!before) return
+    const ctx = await browser.newContext({ viewport: PHONE })
+    const page = await enrollAndLand(ctx, email)
+    await setOwnMacroTargets(page, before.targets)
+    await setOwnTrackingMode(page, before.mode)
+    await cleanup?.(page)
+    const restored = await readSettings(page)
+    await ctx.close()
+    expect(restored).toEqual(before)
+  })
+}
+
+/** Turns the caller's own weight tracker on or off. */
+export const setOwnWeightTracker = async (page: Page, on: boolean): Promise<void> => {
+  const { id } = await myUser(page)
+  await api(page, `/api/users/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ weightTrackerEnabled: on }),
+  })
+}
+
+/**
+ * Removes the caller's deletion records. Deleting an Apple Health reading
+ * writes one, so that the next sync does not bring the reading back. A spec
+ * that made such a reading calls this AFTER `resetOwnWeight`, which is what
+ * writes the record.
+ */
+export const clearOwnWeightDeletions = async (page: Page): Promise<void> => {
+  const { docs } = await list<{ id: number }>(
+    page,
+    '/api/weight-reading-deletions?depth=0&limit=1000',
+  )
+  for (const doc of docs) {
+    await api(page, `/api/weight-reading-deletions/${doc.id}`, { method: 'DELETE' })
+  }
 }
 
 /**
@@ -242,43 +277,37 @@ export const resetOwnWeight = async (page: Page): Promise<void> => {
   }
 }
 
+export const resetOwnDailyHealthTotals = async (page: Page): Promise<void> => {
+  const { docs } = await list<{ id: number }>(
+    page,
+    '/api/daily-health-totals?depth=0&limit=1000',
+  )
+  for (const doc of docs) {
+    await api(page, `/api/daily-health-totals/${doc.id}`, { method: 'DELETE' })
+  }
+}
+
 /**
  * Deletes every fixture whose name carries `prefix`, in the order the reference
  * guards force. The order itself lives in `./teardown-order` so the integration
  * tests can prove it against the same data this iterates.
  *
- * For `meal`, the caller's day is reset FIRST - see the note on `MEAL_TEARDOWN`
- * for why that is a correctness requirement and not a convenience.
+ * The caller's day is reset FIRST - see the note on `MEAL_TEARDOWN` for why that
+ * is a correctness requirement and not a convenience.
  *
  * Deletes go one document at a time on purpose. Payload's bulk delete reports
  * per-document failures inside a 200 response, which would swallow exactly the
  * guard errors a wrong order is supposed to raise.
  */
-export const deleteFixturesByPrefix = async (
-  page: Page,
-  prefix: string,
-  kind: FixtureKind,
-): Promise<void> => {
-  if (kind === 'meal') await resetOwnDay(page)
+export const deleteFixturesByPrefix = async (page: Page, prefix: string): Promise<void> => {
+  await resetOwnDay(page)
 
-  for (const step of TEARDOWN[kind]) {
-    if (step.collection === 'session-logs') {
-      // NOT prefix-scoped, and cannot be: `session-logs` has no naming field at
-      // all, so there is nothing to match a prefix against. This deletes EVERY
-      // log the caller owns. That is wider than the function's name implies, so
-      // it is stated here rather than left to be discovered: a spec that
-      // provisions a log it still asserts on must not call the workout teardown
-      // in between.
-      await resetOwnSessionLogs(page)
-      continue
-    }
-
+  for (const step of MEAL_TEARDOWN) {
     if (step.collection === 'meal-day-templates') {
       await deleteTemplatesForPrefixedDinners(page, prefix)
       continue
     }
 
-    const field = NAME_FIELD[step.collection]
     // `like` is a NARROWING PRE-FILTER ONLY, never the decision to delete.
     // Payload's `like` on postgres splits the value on whitespace and requires
     // each word as `%word%` ANYWHERE in the field
@@ -288,15 +317,15 @@ export const deleteFixturesByPrefix = async (
     // the seeded `Picker Allergen Bar`, and one spec's prefix appearing inside
     // another spec's fixture name would delete across specs. Nothing would
     // notice - the extra document is simply gone.
-    let query = `/api/${step.collection}?depth=0&limit=1000&where[${field}][like]=${encodeURIComponent(prefix)}`
+    let query = `/api/${step.collection}?depth=0&limit=1000&where[name][like]=${encodeURIComponent(prefix)}`
     if (step.combo === true) query += '&where[isCombo][equals]=true'
     // `not_equals: true` rather than `equals: false`, so foods that never set
     // the flag (null) are included in the component pass.
     if (step.combo === false) query += '&where[isCombo][not_equals]=true'
 
-    const { docs } = await list<{ id: number }>(page, query)
+    const { docs } = await list<{ id: number; name: string }>(page, query)
     // The actual prefix test, shared with the integration tests that prove it.
-    const mine = matchingPrefix(docs, field, prefix)
+    const mine = matchingPrefix(docs, prefix)
 
     if (step.collection === 'foods' && mine.length > 0) {
       const foodIds = mine.map((d) => d.id)
@@ -315,22 +344,13 @@ export const deleteFixturesByPrefix = async (
  *
  * **`meal-day-templates` cannot be matched by a name prefix at all**, which is
  * why it gets its own step instead of going through the generic path.
- * `MealDayTemplates.title` is `readOnly` and REGENERATED on every write by a
- * `beforeChange` hook as `"<member name> - <dinner name> - <gate label>"`
- * (`MealDayTemplates.ts:93`), so a caller-supplied title is discarded. A fixture
- * created with the title `"MyPrefix Template"` is stored as
- * `"Alex - MyPrefix Dinner - without gate"`, which does not START with the
- * prefix. It only CONTAINS it, by way of the dinner name.
+ * `MealDayTemplates.title` is REGENERATED on every write by a `beforeChange` hook
+ * as `"<member name> - <dinner name> - <gate label>"`, so a fixture's title never
+ * STARTS with the prefix. It only contains it, by way of the dinner name.
  *
- * A `like` query hid that, because `like` is a contains match - so the original
- * prefix matching appeared to work here purely by accident, and would have gone
- * on appearing to work until a seeded template happened to contain the prefix's
- * words too.
- *
- * Matching on the `dinner` relationship is the honest version: a spec's
- * template points at that spec's own fixture dinner, and the seeded templates
- * point at seeded dinners, so this deletes exactly the spec's own rows and
- * leaves the other member's seeded cards standing (the AC 8 requirement).
+ * So this matches on the `dinner` relationship: a spec's template points at that
+ * spec's own fixture dinner, and the seeded templates point at seeded dinners, so
+ * the other member's seeded cards stay (the AC 8 requirement).
  *
  * This runs BEFORE the dinners are deleted, which the teardown order guarantees.
  */
@@ -339,7 +359,7 @@ const deleteTemplatesForPrefixedDinners = async (page: Page, prefix: string): Pr
     page,
     `/api/dinners?depth=0&limit=1000&where[name][like]=${encodeURIComponent(prefix)}`,
   )
-  const ids = matchingPrefix(dinners, 'name', prefix).map((d) => d.id)
+  const ids = matchingPrefix(dinners, prefix).map((d) => d.id)
   if (ids.length === 0) return
 
   const { docs: templates } = await list<{ id: number }>(
@@ -389,7 +409,7 @@ const assertNoTemplateReference = async (page: Page, foodIds: number[]): Promise
  *
  * `resetOwnDay` removes the CALLER's check-offs, which is why the meal teardown
  * runs it first. But it is own-row by construction, so the OTHER member's
- * check-offs survive it. A spec that drives both members (z-daily-view already
+ * check-offs survive it. A spec that drives both members (as daily-view
  * does) can leave Sam holding a check-off for a fixture food and tear down from
  * Alex's page.
  *

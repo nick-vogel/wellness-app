@@ -1,10 +1,10 @@
-import { createLocalReq, getPayload, Payload, type PayloadRequest } from 'payload'
+import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { Food, User } from '@/payload-types'
 
-import { dailyEndpoints } from '@/endpoints/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // v2 AC 8, 9: GET /combos/:id. What is inside a combo, what each component
 // contributes, and the combo's per-unit totals.
@@ -25,12 +25,6 @@ let bread: Food
 let bowl: Food
 let fiberBomb: Food
 
-const endpoint = () => {
-  const found = dailyEndpoints.find((e) => e.path === '/combos/:id' && e.method === 'get')
-  if (!found) throw new Error('no GET /combos/:id endpoint')
-  return found
-}
-
 type ComboDetail = {
   id: number
   name: string
@@ -40,13 +34,11 @@ type ComboDetail = {
   perUnit?: Record<string, number>
 }
 
-const getCombo = async (user: User, id: number | string, rowId?: number) => {
-  const req = await createLocalReq({ user }, payload)
-  ;(req as { routeParams?: unknown }).routeParams = { id: String(id) }
-  ;(req as { query?: unknown }).query = rowId ? { rowId: String(rowId) } : {}
-  const res = await endpoint().handler(req as PayloadRequest)
-  return { status: res.status, body: (await res.json()) as ComboDetail }
-}
+const getCombo = (user: User, id: number | string, rowId?: number) =>
+  callEndpoint<ComboDetail>('/combos/:id', 'get', user, undefined, {
+    routeParams: { id: String(id) },
+    query: rowId ? { rowId: String(rowId) } : {},
+  })
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
@@ -140,7 +132,6 @@ describe('GET /combos/:id (v2 AC 8)', () => {
     expect(body.perUnit!.carbs).toBe(15)
     expect(body.perUnit!.fiber).toBe(10)
     expect(body.perUnit!.netCarbs).toBe(5)
-    expect(body.perUnit!.netCarbs).not.toBe(10)
 
     // And no component carries a netCarbs figure at all: there is no coherent
     // per-component one.
@@ -243,5 +234,16 @@ describe('GET /combos/:id?rowId= (v2 AC 9)', () => {
     expect(body.overridden).toBe(false)
     expect(body.components).toHaveLength(2)
     expect(body.perUnit!.calories).toBe(235)
+  })
+})
+
+describe('creating a combo (meal-builder AC 14)', () => {
+  it('refuses a name another food already has, and names the field', async () => {
+    await expect(
+      payload.create({
+        collection: 'foods',
+        data: { name: 'Combo Bowl', isCombo: true, components: [{ food: bread.id, qty: 1 }] },
+      }),
+    ).rejects.toThrow(/invalid: name/i)
   })
 })

@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import WellnessSync
 
-// Persistence of SyncStatus across launches, fallback on corrupt bytes, and
-// backward-compatible decoding of #58-format SyncCounts JSON.
+// Persistence of SyncStatus across launches and app updates, and fallback on
+// corrupt bytes.
 struct SyncStatusStoreTests {
     private func freshDefaults() throws -> UserDefaults {
         try #require(UserDefaults(suiteName: "SyncStatusStoreTests.\(UUID().uuidString)"))
@@ -16,11 +16,7 @@ struct SyncStatusStoreTests {
     }
 
     @Test(arguments: [
-        SyncOutcome.synced(SyncCounts(
-            sent: 2, created: 1, updated: 1, unchanged: 0, deleted: 0, refused: 0,
-            daysSent: 3, daysCreated: 2, daysUpdated: 1, daysUnchanged: 0, daysRefused: 0,
-            firstSync: false
-        )),
+        SyncOutcome.synced(SyncCounts(sent: 2, refused: 1, daysSent: 3, daysRefused: 1, firstSync: false)),
         .failed(.noToken),
         .failed(.tokenUnreadable),
         .failed(.healthLocked),
@@ -49,25 +45,36 @@ struct SyncStatusStoreTests {
         #expect(store.load() == SyncStatus())
     }
 
-    @Test func legacyCountsJSONWithoutDailyTotalsKeysDecodesWithZeroDayCounts() throws {
+    // What builds 1.0 and 1.1 wrote, so an update keeps the member's last sync.
+    @Test func aStatusSavedByAnEarlierBuildStillReads() throws {
         let defaults = try freshDefaults()
         let store = UserDefaultsSyncStatusStore(defaults: defaults)
-        let legacyJSON = """
-        {
-          "lastOutcome": {
-            "synced": {
-              "_0": {
-                "sent": 2, "created": 2, "updated": 0, "unchanged": 0,
-                "deleted": 0, "refused": 0, "firstSync": true
-              }
-            }
-          }
-        }
+        let saved = """
+        {"lastOutcome":{"synced":{"_0":{"created":1,"daysCreated":6,"daysRefused":10,"daysSent":11,\
+        "daysUnchanged":9,"daysUpdated":8,"deleted":4,"firstSync":true,"refused":5,"sent":7,"unchanged":3,\
+        "updated":2}}},"lastSyncedAt":819817445}
         """
-        defaults.set(Data(legacyJSON.utf8), forKey: store.key)
+        defaults.set(Data(saved.utf8), forKey: store.key)
 
-        let loaded = store.load()
+        let status = store.load()
 
-        #expect(loaded.lastOutcome == .synced(SyncCounts(sent: 2, created: 2, firstSync: true)))
+        #expect(status.lastSyncedAt == Date(timeIntervalSince1970: 1_798_124_645))
+        guard case .synced(let counts) = status.lastOutcome else {
+            Issue.record("expected a sync, got \(String(describing: status.lastOutcome))")
+            return
+        }
+        #expect(counts.sent == 7)
+        #expect(counts.refused == 5)
+        #expect(counts.daysSent == 11)
+        #expect(counts.daysRefused == 10)
+        #expect(counts.firstSync)
+    }
+
+    @Test func aFailureSavedByAnEarlierBuildStillReads() throws {
+        let defaults = try freshDefaults()
+        let store = UserDefaultsSyncStatusStore(defaults: defaults)
+        defaults.set(Data(#"{"lastOutcome":{"failed":{"_0":{"ingest":{"_0":{"badRequest":{"message":"no"}}}}}}}"#.utf8), forKey: store.key)
+
+        #expect(store.load().lastOutcome == .failed(.ingest(.badRequest(message: "no"))))
     }
 }

@@ -7,11 +7,6 @@ struct DailyTotalsCursors: Equatable, Sendable {
     var activeEnergy: CalendarDay?
     var steps: CalendarDay?
 
-    init(activeEnergy: CalendarDay? = nil, steps: CalendarDay? = nil) {
-        self.activeEnergy = activeEnergy
-        self.steps = steps
-    }
-
     var isEmpty: Bool {
         activeEnergy == nil && steps == nil
     }

@@ -4,7 +4,7 @@ import config from '@/payload.config'
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { Dinner, User } from '@/payload-types'
 
-// Spec AC 1 gate (phase 1 step 1): per-member day records. Compound
+// Spec AC 1: per-member day records. Compound
 // (member, date) uniqueness, explicit boolean create check, query-shaped
 // own-only updates, member pinned on every write, stamp writable only via
 // the setMemberDayStamp context signal, household-shared reads, no deletes.
@@ -14,13 +14,6 @@ let alex: User
 let sam: User
 let dinner: Dinner
 let otherDinner: Dinner
-
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
 
 describe('member-days access control (spec AC 1)', () => {
   beforeAll(async () => {
@@ -58,8 +51,9 @@ describe('member-days access control (spec AC 1)', () => {
       data: { member: sam.id, date: '2026-08-01', dinner: otherDinner.id },
       user: sam,
       overrideAccess: false,
+      depth: 0,
     })
-    expect(idOf(samDay.member)).toBe(sam.id)
+    expect(samDay.member).toBe(sam.id)
   })
 
   it('rejects B creating a member-day naming A (boolean create rule)', async () => {
@@ -107,7 +101,7 @@ describe('member-days access control (spec AC 1)', () => {
       overrideAccess: false,
     })
     expect(after.gateAnswer ?? null).toBeNull()
-    expect(idOf(after.dinner)).toBe(dinner.id)
+    expect(after.dinner).toBe(dinner.id)
   })
 
   it('pins member on update: A cannot reassign an own row to B', async () => {
@@ -123,10 +117,11 @@ describe('member-days access control (spec AC 1)', () => {
       data: { member: sam.id, gateAnswer: 'yes' },
       user: alex,
       overrideAccess: false,
+      depth: 0,
     })
     // The answer write lands, the member pin holds.
     expect(updated.gateAnswer).toBe('yes')
-    expect(idOf(updated.member)).toBe(alex.id)
+    expect(updated.member).toBe(alex.id)
   })
 
   it('discards a data-supplied generatedFor without the context signal', async () => {
@@ -146,9 +141,10 @@ describe('member-days access control (spec AC 1)', () => {
       },
       user: alex,
       overrideAccess: false,
+      depth: 0,
     })
     expect(attacked.generatedFor?.generated ?? false).toBe(false)
-    expect(idOf(attacked.generatedFor?.dinner) ?? null).toBeNull()
+    expect(attacked.generatedFor?.dinner ?? null).toBeNull()
   })
 
   it('writes and clears the stamp through the single context signal', async () => {
@@ -165,12 +161,13 @@ describe('member-days access control (spec AC 1)', () => {
       data: {},
       user: alex,
       overrideAccess: false,
+      depth: 0,
       context: {
         setMemberDayStamp: { dinner: dinner.id, gateAnswer: 'yes', generated: true },
       },
     })
     expect(stamped.generatedFor?.generated).toBe(true)
-    expect(idOf(stamped.generatedFor?.dinner)).toBe(dinner.id)
+    expect(stamped.generatedFor?.dinner).toBe(dinner.id)
     expect(stamped.generatedFor?.gateAnswer).toBe('yes')
 
     // The reset path's cleared shape flows through the SAME signal.
@@ -231,5 +228,65 @@ describe('member-days access control (spec AC 1)', () => {
         overrideAccess: false,
       }),
     ).rejects.toThrow()
+  })
+})
+
+describe('a dinner a day references cannot be deleted', () => {
+  const REFUSAL =
+    "Cannot delete this dinner: referenced by a member's day. Days are kept as history, so this dinner cannot be deleted while one uses it."
+
+  const newDinner = (name: string) => payload.create({ collection: 'dinners', data: { name } })
+
+  const dayOf = (id: number) => payload.findByID({ collection: 'member-days', id, depth: 0 })
+
+  it("refuses for the other member's past day, and the day keeps its dinner", async () => {
+    const picked = await newDinner('Guard Past Pick')
+    const day = await payload.create({
+      collection: 'member-days',
+      data: { member: sam.id, date: '2026-01-10', dinner: picked.id },
+      user: sam,
+      overrideAccess: false,
+    })
+    await expect(
+      payload.delete({ collection: 'dinners', id: picked.id, user: alex, overrideAccess: false }),
+    ).rejects.toMatchObject({ status: 400, message: REFUSAL })
+    expect((await dayOf(day.id)).dinner).toBe(picked.id)
+  })
+
+  it('refuses when only the generation stamp still holds the dinner', async () => {
+    const generated = await newDinner('Guard Stamp Only')
+    const day = await payload.create({
+      collection: 'member-days',
+      data: { member: sam.id, date: '2026-01-11', dinner: dinner.id },
+      user: sam,
+      overrideAccess: false,
+      context: {
+        setMemberDayStamp: { dinner: generated.id, gateAnswer: null, generated: true },
+      },
+    })
+    await expect(
+      payload.delete({ collection: 'dinners', id: generated.id, user: alex, overrideAccess: false }),
+    ).rejects.toMatchObject({ status: 400, message: REFUSAL })
+    expect((await dayOf(day.id)).generatedFor?.dinner).toBe(generated.id)
+  })
+
+  it('a bulk delete removes the unused dinner and refuses the used one', async () => {
+    const used = await newDinner('Guard Bulk Used')
+    const unused = await newDinner('Guard Bulk Unused')
+    const day = await payload.create({
+      collection: 'member-days',
+      data: { member: sam.id, date: '2026-01-12', dinner: used.id },
+      user: sam,
+      overrideAccess: false,
+    })
+    const result = await payload.delete({
+      collection: 'dinners',
+      where: { id: { in: [used.id, unused.id] } },
+      user: alex,
+      overrideAccess: false,
+    })
+    expect(result.docs.map((doc) => doc.id)).toEqual([unused.id])
+    expect(result.errors).toMatchObject([{ id: used.id, message: REFUSAL }])
+    expect((await dayOf(day.id)).dinner).toBe(used.id)
   })
 })

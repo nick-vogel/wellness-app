@@ -1,6 +1,15 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 
-import { PHONE, api, enrollAndLand, gotoHydrated, myUser, resetOwnWeight, shotDir } from './helpers'
+import {
+  PHONE,
+  api,
+  clearOwnWeightDeletions,
+  enrollAndLand,
+  gotoHydrated,
+  resetOwnWeight,
+  setOwnWeightTracker,
+  shotDir,
+} from './helpers'
 import { SITE_URL } from './helpers/urls'
 
 // wellness#58, wellness#59 and wellness#115 with the real app: the cms side of
@@ -20,9 +29,15 @@ import { SITE_URL } from './helpers/urls'
 // person driving the app adds the samples in the Health app and keeps the
 // Device panel screenshots beside this run's stage screenshots.
 //
-// Order-independent (docs/specs/e2e-order-independence.md): it provisions its
-// own tracker setting, and in teardown revokes the token and deletes
+// Order-independent (docs/e2e-contract.md): it provisions its
+// own tracker setting, and in teardown revokes each member's token and deletes
 // the readings, deletion records and daily totals it caused.
+
+const sessionOf = async (ctx: BrowserContext) =>
+  (await ctx.cookies()).find((c) => c.name === 'payload-token')!.value
+
+const countAppleHealthReadings = async (page: Page) =>
+  (await api<{ totalDocs: number }>(page, APPLE_HEALTH_COUNT)).totalDocs
 
 const STAGE_TIMEOUT = 15 * 60_000
 const APPLE_HEALTH_COUNT = '/api/weight-readings?where[source][equals]=apple-health&limit=0&depth=0'
@@ -35,16 +50,17 @@ type DailyTotalDoc = {
   timeZone: string
 }
 
-test('the iPhone app sends weights and daily totals, updates them in place, and recovers after a disconnect', async ({
+test('the iPhone app sends weights and daily totals, updates them in place, recovers after a disconnect, and starts over for a second member', async ({
   browser,
 }, testInfo) => {
-  testInfo.setTimeout(45 * 60_000)
+  testInfo.setTimeout(60 * 60_000)
   const ctx = await browser.newContext({ viewport: PHONE })
   const alex = await enrollAndLand(ctx, 'alex@example.com')
-  const { id } = await myUser(alex)
 
-  const appleHealthReadings = async () =>
-    (await api<{ totalDocs: number }>(alex, APPLE_HEALTH_COUNT)).totalDocs
+  const samCtx = await browser.newContext({ viewport: PHONE })
+  const sam = await enrollAndLand(samCtx, 'sam@example.com')
+
+  const appleHealthReadings = () => countAppleHealthReadings(alex)
 
   const latestDailyTotals = async () =>
     (await api<{ docs: DailyTotalDoc[] }>(alex, '/api/daily-health-totals?sort=-date&limit=20&depth=0'))
@@ -67,14 +83,10 @@ test('the iPhone app sends weights and daily totals, updates them in place, and 
   }
 
   try {
-    await api(alex, `/api/users/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ weightTrackerEnabled: true }),
-    })
+    await setOwnWeightTracker(alex, true)
     await api(alex, '/api/health-sync/token', { method: 'DELETE' })
 
-    const session = (await ctx.cookies()).find((c) => c.name === 'payload-token')!.value
-    console.log(`IOS_SIM stage=1 session=${session} expectWeights=2 expectMinSteps=1200 expectMinKcal=250`)
+    console.log(`IOS_SIM stage=1 session=${await sessionOf(ctx)} expectWeights=2 expectMinSteps=1200 expectMinKcal=250`)
     await expect
       .poll(
         async () => {
@@ -153,23 +165,39 @@ test('the iPhone app sends weights and daily totals, updates them in place, and 
     console.log(
       `IOS_SIM stage=3 pass date=${stage3Row.date} steps=${stage3Row.steps} kcal=${stage3Row.activeEnergyKcal} tz=${stage3Row.timeZone}`,
     )
+
+    // The phone is connected to the first member, and has sent everything.
+    await api(sam, '/api/health-sync/token', { method: 'DELETE' })
+    expect(await countAppleHealthReadings(sam)).toBe(0)
+    console.log(`IOS_SIM stage=4 session=${await sessionOf(samCtx)} expectWeights=4 expectSteps=${expectedStage3Steps}`)
+    await expect
+      .poll(
+        async () => {
+          const totals = await api<{ docs: DailyTotalDoc[] }>(
+            sam,
+            `/api/daily-health-totals?where[date][equals]=${stage1Row.date}&depth=0`,
+          )
+          return { weights: await countAppleHealthReadings(sam), steps: totals.docs[0]?.steps }
+        },
+        { timeout: STAGE_TIMEOUT, intervals: [3_000] },
+      )
+      .toEqual({ weights: 4, steps: expectedStage3Steps })
+    expect(await appleHealthReadings()).toBe(4)
+    console.log('IOS_SIM stage=4 pass')
   } finally {
-    await api(alex, '/api/health-sync/token', { method: 'DELETE' })
-    await resetOwnWeight(alex)
-    const { docs: deletions } = await api<{ docs: { id: number }[] }>(
-      alex,
-      '/api/weight-reading-deletions?depth=0&limit=1000',
-    )
-    for (const doc of deletions) {
-      await api(alex, `/api/weight-reading-deletions/${doc.id}`, { method: 'DELETE' })
-    }
-    const { docs: dailyTotals } = await api<{ docs: { id: number }[] }>(
-      alex,
-      '/api/daily-health-totals?depth=0&limit=1000',
-    )
-    for (const doc of dailyTotals) {
-      await api(alex, `/api/daily-health-totals/${doc.id}`, { method: 'DELETE' })
+    for (const member of [alex, sam]) {
+      await api(member, '/api/health-sync/token', { method: 'DELETE' })
+      await resetOwnWeight(member)
+      await clearOwnWeightDeletions(member)
+      const { docs: dailyTotals } = await api<{ docs: { id: number }[] }>(
+        member,
+        '/api/daily-health-totals?depth=0&limit=1000',
+      )
+      for (const doc of dailyTotals) {
+        await api(member, `/api/daily-health-totals/${doc.id}`, { method: 'DELETE' })
+      }
     }
     await ctx.close()
+    await samCtx.close()
   }
 })

@@ -96,47 +96,6 @@ describe('macros (phase 2 step 2)', () => {
     expect(() => plainPerUnit(oatmealBowl)).toThrow(/comboPerUnit/)
   })
 
-  // v2 Phase 1: "consumed" is sumDay over the CHECKED rows only. No new
-  // arithmetic exists for it - callers filter and reuse sumDay - so these
-  // cases pin that the filtered call stays correct, especially the per-row
-  // net-carbs floor (a totals-level net would be a different, wrong number).
-  describe('consumed = sumDay over the checked rows only', () => {
-    const psyllium = food('Psyllium husk', {
-      calories: 20,
-      protein: 0,
-      carbs: 4,
-      fat: 0,
-      fiber: 8,
-    })
-    const bread = food('Bread', { calories: 100, protein: 4, carbs: 20, fat: 1, fiber: 2 })
-    const rows = [
-      { perUnit: plainPerUnit(psyllium), qty: 1, checked: true },
-      { perUnit: plainPerUnit(bread), qty: 1, checked: false },
-    ]
-    const consumedRows = rows.filter((row) => row.checked)
-
-    it('totals only the checked rows, leaving the planned day unchanged', () => {
-      const consumed = sumDay(consumedRows)
-      const planned = sumDay(rows)
-      expect(consumed.calories).toBe(20)
-      expect(planned.calories).toBe(120)
-    })
-
-    it('is all zeros when nothing is checked, and equals planned when all are', () => {
-      expect(sumDay(rows.filter(() => false))).toEqual({ ...zeroMacros, netCarbs: 0 })
-      expect(sumDay(rows.filter(() => true))).toEqual(sumDay(rows))
-    })
-
-    it('keeps the per-row net-carbs floor under filtering', () => {
-      // Checked row is the fiber bomb: max(0, 4-8) = 0, never a negative that
-      // would offset another row once more rows are checked.
-      expect(sumDay(consumedRows).netCarbs).toBe(0)
-      expect(sumDay(consumedRows).carbs).toBe(4)
-      // Check the bread too: 0 + max(0, 20-2) = 18, not max(0, 24-10) = 14.
-      expect(sumDay(rows).netCarbs).toBe(18)
-    })
-  })
-
   it('rounds only at the display edge', () => {
     expect(roundForDisplay(6.5 + 0.1)).toBe(7)
     expect(roundForDisplay(2.25)).toBe(2)

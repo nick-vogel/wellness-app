@@ -1,7 +1,7 @@
 // Single source of day-boundary math (Decision 2 / plan risk table): every
 // YYYY-MM-DD date string in the daily pipeline comes from here, computed in
-// the HOUSEHOLD timezone. No other code derives dates, so DST and rollover
-// behavior is testable in one place. Device clocks are never consulted.
+// the HOUSEHOLD timezone, so DST and rollover behavior is testable in one
+// place. Device clocks are never consulted.
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>()
 
@@ -30,6 +30,6 @@ export const dateStringInTz = (instant: Date, tz: string): string =>
 export const todayInHousehold = (tz: string, now: Date = new Date()): string =>
   dateStringInTz(now, tz)
 
-/** Guard for date strings arriving via query params. */
+/** Guard for the stored date fields, which any write path can send. */
 export const isDateString = (value: unknown): value is string =>
   typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)

@@ -1,9 +1,9 @@
-import { createLocalReq, getPayload, type Payload, type PayloadRequest } from 'payload'
+import { getPayload, type Payload } from 'payload'
 import config from '@/payload.config'
 
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import type { User } from '@/payload-types'
-import { dailyEndpoints } from '@/endpoints/daily'
+import { callEndpoint } from './helpers/endpoint'
 
 // wellness#119: when /daily/state offers the protein figure, and from whose
 // weigh-ins. The arithmetic and the 30-day limit are in
@@ -15,13 +15,9 @@ let alex: User
 let sam: User
 
 const guideFor = async (user: User): Promise<unknown> => {
-  const found = dailyEndpoints.find((e) => e.path === '/daily/state' && e.method === 'get')
-  if (!found) throw new Error('no endpoint get /daily/state')
-  const req = await createLocalReq({ user }, payload)
-  ;(req as { query?: unknown }).query = {}
-  const res = await found.handler(req as PayloadRequest)
+  const res = await callEndpoint<{ proteinGuideGrams?: unknown }>('/daily/state', 'get', user)
   expect(res.status).toBe(200)
-  return ((await res.json()) as { proteinGuideGrams?: unknown }).proteinGuideGrams
+  return res.body.proteinGuideGrams
 }
 
 const setUser = (user: User, data: Partial<User>): Promise<User> =>

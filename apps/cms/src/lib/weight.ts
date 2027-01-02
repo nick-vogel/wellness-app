@@ -11,18 +11,21 @@ export const RECENT_AVERAGE_COUNT = 7
 export const READINGS_LIST_LIMIT = 30
 // Allow 5 minutes of clock skew for a phone clock running slightly fast.
 export const FUTURE_RECORDED_AT_ALLOWANCE_MS = 5 * 60 * 1000
+export const BAD_TIME_REFUSAL = 'Check the date and time. The year must be 1900 or later.'
+export const SAME_TIME_REFUSAL =
+  'You already have a weight at that date and time, so nothing was changed.'
 
 export type WeightSource = 'manual' | 'apple-health'
 
 export type RawWeightReading = {
-  id: number | string
+  id: number
   recordedAt: string
   weightKg: number
   source: WeightSource
 }
 
 export type WeightReadingItem = {
-  id: number | string
+  id: number
   recordedAt: string
   day: string
   weightLbs: number
@@ -115,10 +118,7 @@ export const lbsToKg = (lbs: number): number => {
   return Math.round(lbs * KG_PER_POUND * 1e6) / 1e6
 }
 
-export const kgToLbsDisplay = (kg: number): number => {
-  const rounded = Math.round((kg / KG_PER_POUND) * 10) / 10
-  return Object.is(rounded, -0) ? 0 : rounded
-}
+export const kgToLbsDisplay = (kg: number): number => Math.round((kg / KG_PER_POUND) * 10) / 10
 
 export const kgToLbsInput = (kg: number): string => {
   const rounded = Math.round((kg / KG_PER_POUND) * 100) / 100
@@ -165,6 +165,14 @@ export const formatReadingTimestamp = (recordedAt: string, tz: string): string =
   return formatted.replace(/[\u00a0\u202f]/g, ' ')
 }
 
+/** Null for an invalid time, or one before 1900: a mistyped year, which the day math cannot read. */
+export const parseTimestampIso = (value: unknown): string | null => {
+  const isText = typeof value === 'string' && value.trim() !== ''
+  if (!isText && !(value instanceof Date)) return null
+  const parsed = new Date(value)
+  return parsed.getUTCFullYear() >= 1900 ? parsed.toISOString() : null
+}
+
 const wallClockParts = (instant: Date, tz: string) => {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: tz,
@@ -194,8 +202,9 @@ export const householdDateTimeToIso = (localValue: string, tz: string): string |
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(localValue.trim())
   if (!match) return null
   const [, y, m, d, hh, mm] = match
+  // `Date.UTC` reads the years 0 to 99 as 1900 to 1999, so a year typed as 26 would pass.
+  if (Number(y) < 1900) return null
   const targetUtc = Date.UTC(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm))
-  if (!Number.isFinite(targetUtc)) return null
 
   const offsetAt = (ms: number): number => {
     const p = wallClockParts(new Date(ms), tz)
@@ -216,18 +225,29 @@ export const householdDateTimeToIso = (localValue: string, tz: string): string |
   return new Date(resolved).toISOString()
 }
 
-const compareIds = (a: number | string, b: number | string): number => {
-  if (typeof a === 'number' && typeof b === 'number') return a - b
-  const numA = Number(a)
-  const numB = Number(b)
-  if (Number.isFinite(numA) && Number.isFinite(numB) && numA !== numB) return numA - numB
-  return String(a).localeCompare(String(b))
-}
-
 const compareAsc = (
-  a: { timeMs: number; id: number | string },
-  b: { timeMs: number; id: number | string },
-): number => a.timeMs - b.timeMs || compareIds(a.id, b.id)
+  a: { timeMs: number; id: number },
+  b: { timeMs: number; id: number },
+): number => a.timeMs - b.timeMs || a.id - b.id
+
+/** The first reading of each day, oldest day first. */
+export const firstWeightPerDay = (
+  docs: readonly RawWeightReading[],
+  timezone: string,
+): { day: string; id: number; weightKg: number }[] => {
+  const byDay = new Map<string, { timeMs: number; id: number; weightKg: number }>()
+  for (const { id, recordedAt, weightKg } of docs) {
+    const instant = new Date(recordedAt)
+    const day = dateStringInTz(instant, timezone)
+    const reading = { timeMs: instant.getTime(), id, weightKg }
+    const first = byDay.get(day)
+    if (!first || compareAsc(reading, first) < 0) byDay.set(day, reading)
+  }
+  return [...byDay.keys()].sort().map((day) => {
+    const { id, weightKg } = byDay.get(day)!
+    return { day, id, weightKg }
+  })
+}
 
 export const summarizeWeightReadings = (
   docs: readonly RawWeightReading[],
@@ -237,30 +257,8 @@ export const summarizeWeightReadings = (
   const today = todayInHousehold(timezone, now)
   const windowStartDay = subtractDays(today, WEIGHT_WINDOW_DAYS)
 
-  const normalized = docs.map((doc) => ({
-    ...doc,
-    timeMs: new Date(doc.recordedAt).getTime(),
-    day: dateStringInTz(new Date(doc.recordedAt), timezone),
-  }))
-
-  const byDay = new Map<string, (typeof normalized)[number][]>()
-  for (const item of normalized) {
-    const bucket = byDay.get(item.day)
-    if (bucket) bucket.push(item)
-    else byDay.set(item.day, [item])
-  }
-
-  const firstIdByDay = new Map<string, number | string>()
-  const dailyWeights: { day: string; weightKg: number }[] = []
-
-  const sortedDays = [...byDay.keys()].sort()
-  for (const day of sortedDays) {
-    const bucket = byDay.get(day)!
-    bucket.sort(compareAsc)
-    const first = bucket[0]!
-    firstIdByDay.set(day, first.id)
-    dailyWeights.push({ day, weightKg: first.weightKg })
-  }
+  const dailyWeights = firstWeightPerDay(docs, timezone)
+  const daysFirstIds = new Set(dailyWeights.map(({ id }) => id))
 
   const dailyWeightsUpToToday = dailyWeights.filter((d) => d.day <= today)
 
@@ -324,17 +322,18 @@ export const summarizeWeightReadings = (
     })),
   }
 
-  const readings: WeightReadingItem[] = [...normalized]
+  const readings: WeightReadingItem[] = docs
+    .map((doc) => ({ ...doc, timeMs: new Date(doc.recordedAt).getTime() }))
     .sort((a, b) => compareAsc(b, a))
     .slice(0, READINGS_LIST_LIMIT)
     .map((item) => ({
       id: item.id,
       recordedAt: item.recordedAt,
-      day: item.day,
+      day: dateStringInTz(new Date(item.recordedAt), timezone),
       weightLbs: kgToLbsDisplay(item.weightKg),
       weightInputLbs: kgToLbsInput(item.weightKg),
       source: item.source,
-      isDaysFirst: firstIdByDay.get(item.day) === item.id,
+      isDaysFirst: daysFirstIds.has(item.id),
     }))
 
   return { recentAverage, change90d, chart, readings }
@@ -437,6 +436,6 @@ export const buildChartLayout = (
     yTicks,
     xTicks,
     points,
-    latestPoint: points[points.length - 1] ?? null,
+    latestPoint: points[points.length - 1],
   }
 }

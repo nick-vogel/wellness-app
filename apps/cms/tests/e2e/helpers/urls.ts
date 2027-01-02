@@ -1,15 +1,9 @@
 // THE ONE PLACE THE E2E SUITE LEARNS ITS PORTS AND ITS DATABASE (#29).
 //
-// These three values used to be literals: 3000 and 3001 in `playwright.config.ts`
-// and in 54 places across the specs, and `wellness_e2e` in the connection string.
-// Nothing read an environment variable, so only ONE checkout on this machine
-// could run `pnpm test:e2e` at a time. A second run shared the ports and the
-// database with the first, which is itself one of the flakiness mechanisms #29
-// investigates, and a stray dev server on 3001 failed every chain of a gate run.
-//
-// Each worktree now sets SITE_PORT, CMS_PORT and E2E_DATABASE_URL in its own
-// `.lane-env` and runs the suite concurrently with any other lane. The defaults
-// are the historical values, so a checkout that sets nothing behaves as before.
+// A worktree sets SITE_PORT, CMS_PORT and E2E_DATABASE_URL in its own
+// `.lane-env`, so two lanes can run the suite at once: a shared port stops the
+// second run, and a shared database is dropped under the first. A checkout that
+// sets nothing gets the defaults below.
 
 /** A port from the environment, or its default. Pure, so it has a unit test. */
 export const resolvePort = (
@@ -19,9 +13,8 @@ export const resolvePort = (
 ): number => {
   if (raw === undefined || raw.trim() === '') return fallback
   const port = Number(raw)
-  // A typo must not silently fall back to the shared default: that is exactly
-  // the collision this module exists to remove, and it would come back as a
-  // flaky run rather than as an error.
+  // A typo must not silently fall back to the shared default: that would collide
+  // with another lane and show as a flaky run rather than as an error.
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`${name}="${raw}" is not a port number between 1 and 65535.`)
   }
@@ -42,6 +35,13 @@ export const resolvePorts = (
 }
 
 export const { sitePort: SITE_PORT, cmsPort: CMS_PORT } = resolvePorts(process.env)
+
+/** What the site's server is told about the household and its iPhone app, for the two pages that say it back. */
+export const SITE_SETTINGS = {
+  APPLE_APP_ID: 'ABCDE12345.com.example.wellness',
+  HOUSEHOLD_MEMBERS: 'Alex and Sam',
+  HOUSEHOLD_OPERATOR: 'Alex',
+}
 
 /** The site origin. Specs prefer a RELATIVE path, which `baseURL` resolves against this. */
 export const SITE_URL = `http://localhost:${SITE_PORT}`

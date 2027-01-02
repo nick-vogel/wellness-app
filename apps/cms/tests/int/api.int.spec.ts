@@ -11,16 +11,11 @@ describe('smoke', () => {
     payload = await getPayload({ config: payloadConfig })
   })
 
-  it('is connected to the isolated test database, not the dev one', async () => {
+  it('is connected to this worker’s test database, not the dev one', async () => {
     const pool = (payload.db as unknown as { pool: { query: (sql: string) => Promise<{ rows: { current_database: string }[] }> } }).pool
     const result = await pool.query('select current_database()')
-    expect(result.rows[0].current_database).toBe('wellness_test')
-  })
-
-  it('fetches users', async () => {
-    const users = await payload.find({
-      collection: 'users',
-    })
-    expect(users).toBeDefined()
+    expect(result.rows[0].current_database).toBe(
+      `wellness_test_${process.env.TEST_RUN}_${process.env.VITEST_POOL_ID}`,
+    )
   })
 })

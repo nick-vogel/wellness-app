@@ -1,6 +1,13 @@
 import { expect, test, type Page } from '@playwright/test'
 
-import { PHONE, api, deleteFixturesByPrefix, enrollAndLand, gotoHydrated } from './helpers'
+import {
+  PHONE,
+  api,
+  deleteFixturesByPrefix,
+  enrollAndLand,
+  gotoHydrated,
+  primeDecode,
+} from './helpers'
 import { SITE_URL } from './helpers/urls'
 
 // The scan screen and the shared scan history (#31).
@@ -44,6 +51,9 @@ const HEURISTIC = '5000000000004' // 104 Heuristic Flakes: gluten only in the in
 const ADD = '5000000000005' // 105 Add From History Bar, the one test that saves a food
 /** The saved food's name starts with this, so the teardown deletes only it. */
 const ADD_PREFIX = '105 '
+const UNNAMED = '5000000000006' // no product_name, gluten in the tags
+const CANCELLED = '5000000000007' // 107 Cancelled Bar
+const ONE_LOOKUP = '5000000000008' // 108 One Lookup Bar
 // No fixture file, so it is a miss. The duplicate check is what is under test,
 // not the product, and a miss still writes the history row the test needs.
 const UNANSWERED = '5000000000019'
@@ -52,14 +62,49 @@ const MISSING = '5000000000009'
 
 /** Opens `/scan` with the decode seam primed, and scans once. */
 const scanOnce = async (page: Page, barcode: string): Promise<void> => {
-  await page.addInitScript((code) => {
-    ;(globalThis as { __wellnessDecode__?: string }).__wellnessDecode__ = code
-  }, barcode)
+  await primeDecode(page, barcode)
   await gotoHydrated(page, `${SITE_URL}/scan`)
   await page.getByTestId('scan-open').click()
   await expect(page.getByTestId('scan-sheet')).toBeVisible()
   await expect(page.getByTestId('scan-result')).toBeVisible()
 }
+
+/**
+ * Holds every `POST /api/scan` open until `release` is called, and counts them.
+ *
+ * The gap between the decode and the answer is where Cancel and a camera restart
+ * went wrong, and against a fixture lookup it is too short to act in.
+ */
+const holdLookups = async (page: Page) => {
+  let count = 0
+  let release = () => {}
+  const released = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/api/scan', async (route) => {
+    count += 1
+    await released
+    await route.continue()
+  })
+  return { count: () => count, release }
+}
+
+/** Sends the page to the background or back, as iOS does on an app switch. */
+const setVisibility = (page: Page, state: 'hidden' | 'visible') =>
+  page.evaluate((value) => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, state)
+
+const cameraIsLive = (page: Page) =>
+  page.getByTestId('scan-video').evaluate((video: HTMLVideoElement) => {
+    const stream = video.srcObject as MediaStream | null
+    return stream?.getTracks().some((track) => track.readyState === 'live') ?? false
+  })
+
+// A restarted camera decodes the injected barcode within one 125 ms tick, so a
+// second lookup shows up well inside this.
+const RESTART_WINDOW_MS = 1_500
 
 /** This barcode's newest history entry. Scoped, and `.first()` for a rerun. */
 const entryFor = (page: Page, barcode: string) =>
@@ -195,6 +240,147 @@ test('a barcode the database does not have is recorded as a miss, not as free fr
   await ctx.close()
 })
 
+test('a product with no name keeps its reading, live and in the history', async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: PHONE, permissions: ['camera'] })
+  const alex = await enrollAndLand(ctx, 'alex@example.com')
+
+  await scanOnce(alex, UNNAMED)
+
+  await expect(alex.getByTestId('scan-result-name')).toHaveText(`Product with no name (${UNNAMED})`)
+
+  const entry = entryFor(alex, UNNAMED)
+  await expect(entry.getByTestId('scan-entry-name')).toHaveText(`Product with no name (${UNNAMED})`)
+  await expect(entry.getByTestId('scan-allergen-gluten')).toHaveAttribute('data-status', 'contains')
+
+  await entry.getByTestId('scan-entry-add').click()
+  await expect(alex.getByTestId('food-name')).toHaveValue('')
+  await expect(alex.getByTestId('food-calories')).toHaveValue('210')
+
+  await ctx.close()
+})
+
+test('Cancel during a lookup cancels, and the late answer opens nothing', async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: PHONE, permissions: ['camera'] })
+  const alex = await enrollAndLand(ctx, 'alex@example.com')
+  const lookups = await holdLookups(alex)
+  await primeDecode(alex, CANCELLED)
+  await gotoHydrated(alex, `${SITE_URL}/scan`)
+
+  await alex.getByTestId('scan-open').click()
+  await expect(alex.getByTestId('scan-lookup')).toBeVisible()
+  await alex.getByTestId('scan-sheet').getByRole('button', { name: 'Cancel' }).click()
+  await expect(alex.getByTestId('scan-sheet')).toHaveCount(0)
+
+  const answered = alex.waitForResponse('**/api/scan')
+  lookups.release()
+  expect((await answered).status()).toBe(200)
+  await alex.waitForTimeout(500)
+  await expect(alex.getByTestId('scan-result')).toHaveCount(0)
+
+  await ctx.close()
+})
+
+test('leaving the page during a lookup drops the late answer', async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: PHONE, permissions: ['camera'] })
+  const alex = await enrollAndLand(ctx, 'alex@example.com')
+  const lookups = await holdLookups(alex)
+  await primeDecode(alex, CANCELLED)
+  await gotoHydrated(alex, `${SITE_URL}/`)
+  await alex.getByRole('link', { name: 'Scan' }).click()
+  await alex.getByTestId('scan-open').click()
+  await expect(alex.getByTestId('scan-lookup')).toBeVisible()
+
+  // Back, or the edge swipe, takes the sheet away without a Cancel.
+  await alex.goBack()
+  await expect(alex.getByTestId('scan-sheet')).toHaveCount(0)
+
+  // An answer the page still acted on would reload the history it just left.
+  const reloads: string[] = []
+  alex.on('request', (request) => {
+    if (request.url().includes('/api/scans?')) reloads.push(request.url())
+  })
+  const answered = alex.waitForResponse('**/api/scan')
+  lookups.release()
+  expect((await answered).status()).toBe(200)
+  await alex.waitForTimeout(500)
+  expect(reloads).toEqual([])
+
+  await ctx.close()
+})
+
+test('a page render during a lookup does not scan the packet twice', async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: PHONE, permissions: ['camera'] })
+  const alex = await enrollAndLand(ctx, 'alex@example.com')
+  const lookups = await holdLookups(alex)
+
+  // The history arriving late is what renders the page under the open sheet.
+  let sendHistory = () => {}
+  const historyHeld = new Promise<void>((resolve) => {
+    sendHistory = resolve
+  })
+  await alex.route('**/api/scans?**', async (route) => {
+    await historyHeld
+    await route.continue()
+  })
+  await primeDecode(alex, ONE_LOOKUP)
+  // Not `gotoHydrated`: it waits for the network to go idle, and the held history
+  // request keeps it busy. The retried click covers a button not yet hydrated.
+  await alex.goto(`${SITE_URL}/scan`)
+  await expect(async () => {
+    await alex.getByTestId('scan-open').click({ timeout: 1_000 })
+    await expect(alex.getByTestId('scan-sheet')).toBeVisible({ timeout: 1_000 })
+  }).toPass()
+
+  await expect(alex.getByTestId('scan-lookup')).toBeVisible()
+  sendHistory()
+  await expect(alex.getByText('Loading...')).toHaveCount(0)
+  await alex.waitForTimeout(RESTART_WINDOW_MS)
+  expect(lookups.count()).toBe(1)
+  await expect(alex.getByTestId('scan-lookup')).toBeVisible()
+
+  lookups.release()
+  await expect(alex.getByTestId('scan-result-name')).toContainText('108 One Lookup Bar')
+  expect(lookups.count()).toBe(1)
+
+  await ctx.close()
+})
+
+test('the camera stops when the app is hidden and restarts on return, but not during a lookup', async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext({ viewport: PHONE, permissions: ['camera'] })
+  const alex = await enrollAndLand(ctx, 'alex@example.com')
+  const lookups = await holdLookups(alex)
+  await primeDecode(alex, null)
+  await gotoHydrated(alex, `${SITE_URL}/scan`)
+  await alex.getByTestId('scan-open').click()
+
+  await expect(alex.getByTestId('scan-hint')).toBeVisible()
+  await expect.poll(() => cameraIsLive(alex)).toBe(true)
+  await setVisibility(alex, 'hidden')
+  await expect.poll(() => cameraIsLive(alex)).toBe(false)
+  await setVisibility(alex, 'visible')
+  await expect.poll(() => cameraIsLive(alex)).toBe(true)
+
+  // The restarted camera decodes, which is what proves it came back scanning.
+  await alex.evaluate((code) => {
+    ;(globalThis as { __wellnessDecode__?: string | null }).__wellnessDecode__ = code
+  }, ONE_LOOKUP)
+  await expect(alex.getByTestId('scan-lookup')).toBeVisible()
+
+  await setVisibility(alex, 'hidden')
+  await expect.poll(() => cameraIsLive(alex)).toBe(false)
+  await setVisibility(alex, 'visible')
+  await alex.waitForTimeout(RESTART_WINDOW_MS)
+  expect(lookups.count()).toBe(1)
+  await expect(alex.getByTestId('scan-lookup')).toBeVisible()
+
+  lookups.release()
+  await expect(alex.getByTestId('scan-result-name')).toContainText('108 One Lookup Bar')
+
+  await ctx.close()
+})
+
 test('an entry leads to the existing confirm form, and then reads as already added', async ({
   browser,
 }) => {
@@ -209,7 +395,7 @@ test('an entry leads to the existing confirm form, and then reads as already add
 
   // Rule 4: delete-then-create, so a rerun does not inherit its own food and
   // find the add action already gone.
-  await deleteFixturesByPrefix(alex, ADD_PREFIX, 'meal')
+  await deleteFixturesByPrefix(alex, ADD_PREFIX)
 
   await scanOnce(alex, ADD)
 
@@ -254,7 +440,7 @@ test('an entry leads to the existing confirm form, and then reads as already add
   expect(foods.docs[0]?.allergens?.gluten).toBe('contains')
   expect(foods.docs[0]?.allergens?.dairy).toBe('traces')
 
-  await deleteFixturesByPrefix(alex, ADD_PREFIX, 'meal')
+  await deleteFixturesByPrefix(alex, ADD_PREFIX)
   await ctx.close()
 })
 

@@ -26,7 +26,7 @@ export const FIGURES: {
   key: keyof MacroFigures
   label: string
   short: string
-  targetKey?: 'calories' | 'protein' | 'carbs' | 'fat'
+  targetKey: 'calories' | 'protein' | 'carbs' | 'fat'
 }[] = [
   { key: 'calories', label: 'Calories', short: 'cal', targetKey: 'calories' },
   { key: 'protein', label: 'Protein', short: 'protein', targetKey: 'protein' },
@@ -77,7 +77,7 @@ export function TotalsBar({
   onToggleMode,
   caloriesOnly,
 }: {
-  totals: MacroFigures & { consumed: MacroFigures; planned: MacroFigures }
+  totals: { consumed: MacroFigures; planned: MacroFigures }
   targets: MacroTargets
   deltas: MacroTargets
   remaining: MacroTargets
@@ -97,9 +97,8 @@ export function TotalsBar({
     <section
       aria-label="Running totals"
       // pb: clear the phone's home indicator. A plain bottom-0 bar sits UNDER
-      // it on an iPhone and the last few pixels of the figures are clipped
-      // (reported from a real device; the e2e viewport has no safe-area inset,
-      // so no test can catch this).
+      // it on an iPhone and the last few pixels of the figures are clipped. No
+      // test can catch this: the e2e viewport has no safe-area inset.
       style={{ paddingBottom: 'calc(0.5rem + env(safe-area-inset-bottom, 0px))' }}
       className="fixed inset-x-0 bottom-0 border-t-2 border-indigo-600 bg-white/95 px-2 pt-2 backdrop-blur"
     >
@@ -154,7 +153,7 @@ export function TotalsBar({
             role="progressbar"
             aria-label="Daily calories"
             aria-valuetext={calorieState.progressText}
-            {...(calorieState.hasTarget && calorieState.displayTarget !== null
+            {...(calorieState.displayTarget !== null
               ? {
                   'aria-valuemin': 0,
                   'aria-valuemax': calorieState.displayTarget,
@@ -180,8 +179,7 @@ export function TotalsBar({
         </div>
       ) : (
         <>
-          {/* Four columns, not six: dropping raw carbs and fiber is what buys the
-              width for full labels. */}
+          {/* Four columns: with raw carbs and fiber too, full labels would not fit. */}
           <div className="mx-auto grid max-w-md grid-cols-4 gap-1 text-center">
             {FIGURES.map(({ key, label, targetKey }) => {
               if (key === 'calories') {
@@ -220,13 +218,8 @@ export function TotalsBar({
               }
 
               const figure = macroFigure(figures[key], coverage)
-              const target = targetKey !== undefined ? targets[targetKey] : undefined
-              const comparison =
-                targetKey === undefined
-                  ? undefined
-                  : eaten
-                    ? remaining[targetKey]
-                    : deltas[targetKey]
+              const target = targets[targetKey]
+              const comparison = eaten ? remaining[targetKey] : deltas[targetKey]
 
               // Opposite directions, so opposite tests. Eaten: red only when you
               // have gone OVER (remaining < 0). Planned: red when the plan lands

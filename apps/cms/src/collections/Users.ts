@@ -1,7 +1,9 @@
 import { baseSessionsField, type CollectionConfig } from 'payload'
 
 import { passkeyEndpoints } from '../lib/auth/endpoints'
-import { passkeyStrategy } from '../lib/auth/strategy'
+import { assertSessionChecked, passkeyStrategy } from '../lib/auth/strategy'
+import { secureCookies } from '../lib/auth/webauthn'
+import { lockMembers } from '../lib/lockRow'
 
 // The household's member accounts, created only by seed:users from the members
 // file: invite-only is permanent, so create/delete are closed for everyone.
@@ -12,6 +14,22 @@ export const Users: CollectionConfig = {
   },
   endpoints: passkeyEndpoints,
   hooks: {
+    // An update rewrites the whole `sessions` and `passkeys` arrays from the
+    // row it reads next, so it holds the row from before that read, or it
+    // undoes a sign-in, sign-out or new passkey that lands in between.
+    beforeOperation: [
+      async ({ args, operation, req }) => {
+        if (operation !== 'update' || !req.transactionID) return
+        const { id } = args as { id?: number | string }
+        if (id == null) return lockMembers(req)
+        // Payload answers an id no row can have. Here it would fail the query.
+        const rowId = Number(id)
+        if (Number.isInteger(rowId) && Math.abs(rowId) < 2 ** 31) await lockMembers(req, rowId)
+      },
+    ],
+    // The site signs a member out on "no user", so /me must not say it for a
+    // failure.
+    afterMe: [({ req }) => assertSessionChecked(req)],
     beforeChange: [
       async ({ data, operation }) => {
         if (operation === 'update' && data) delete data.syncToken
@@ -25,6 +43,7 @@ export const Users: CollectionConfig = {
     // 60 days: doubles the 30-day AC floor; renewal is one passkey tap.
     tokenExpiration: 5184000,
     strategies: [passkeyStrategy],
+    cookies: { secure: secureCookies },
   },
   access: {
     create: () => false,

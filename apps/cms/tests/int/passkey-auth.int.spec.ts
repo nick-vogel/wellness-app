@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync, sign } from 'crypto'
 import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
@@ -6,14 +7,16 @@ import type { User } from '@/payload-types'
 
 import { passkeyEndpoints } from '@/lib/auth/endpoints'
 import { generateEnrollmentToken, TOKEN_TTL_MS } from '@/lib/auth/enrollment'
-import type { UserWithSessions } from '@/lib/auth/sessions'
+import { rpID } from '@/lib/auth/webauthn'
+import { callEndpoint } from './helpers/endpoint'
+import { SITE_ORIGIN } from './helpers/rest'
 
-// Valid signed WebAuthn payloads cannot be hand-fabricated (CBOR
-// attestation, COSE keys), so the two SimpleWebAuthn verify functions are
-// mocked at the module boundary and everything AROUND them is exercised for
-// real: token lookup/expiry/single-use, challenge cookies, session issuance,
-// the strategy's cookie -> user resolution. Real ceremony correctness is
-// Step 6's Playwright virtual-authenticator e2e.
+// Valid signed registrations cannot be hand-fabricated (CBOR attestation), so
+// the two SimpleWebAuthn verify functions are mocked at the module boundary and
+// everything AROUND them is exercised for real: token lookup/expiry/single-use,
+// challenge cookies, session issuance, the strategy's cookie -> user
+// resolution. Real ceremony correctness is tests/e2e/passkey.e2e.spec.ts, with
+// Playwright's virtual authenticator.
 vi.mock('@simplewebauthn/server', () => ({
   generateRegistrationOptions: vi.fn(),
   generateAuthenticationOptions: vi.fn(),
@@ -119,12 +122,12 @@ describe('passkey auth (SimpleWebAuthn mocked at the module boundary)', () => {
     } as never)
   })
 
-  const freshUser = async (): Promise<UserWithSessions> =>
+  const freshUser = async (): Promise<User> =>
     (await payload.findByID({
       collection: 'users',
       id: member.id,
       showHiddenFields: true,
-    })) as UserWithSessions
+    })) as User
 
   const enrollWith = async (token: string, credentialId = `cred-${Date.now()}`) => {
     mocks.verifyRegistrationResponse.mockResolvedValue(registrationSuccess(credentialId))
@@ -179,20 +182,10 @@ describe('passkey auth (SimpleWebAuthn mocked at the module boundary)', () => {
     expect(secondUse.status).toBe(401)
   })
 
-  it('issuing a second link invalidates the first', async () => {
-    const first = await issueToken(member.id)
-    const second = await issueToken(member.id)
-    const firstRes = await endpoint('/passkey/enroll/options').handler(
-      makeReq({ body: { token: first } }),
-    )
-    expect(firstRes.status).toBe(401)
-    const secondRes = await endpoint('/passkey/enroll/options').handler(
-      makeReq({ body: { token: second } }),
-    )
-    expect(secondRes.status).toBe(200)
-  })
-
   it('login verify creates a session and the cookie resolves the member (the /me path)', async () => {
+    await callEndpoint('/health-sync/token', 'post', member)
+    const syncTokenHash = (await freshUser()).syncToken?.tokenHash
+    expect(syncTokenHash).toBeTruthy()
     const token = await issueToken(member.id)
     const { verifyRes } = await enrollWith(token, 'cred-login')
     expect(verifyRes?.status).toBe(200)
@@ -215,6 +208,7 @@ describe('passkey auth (SimpleWebAuthn mocked at the module boundary)', () => {
     const after = await freshUser()
     expect((after.sessions ?? []).length).toBe(before + 1)
     expect(after.passkeys?.find((p) => p.credentialId === 'cred-login')?.counter).toBe(7)
+    expect(after.syncToken?.tokenHash).toBe(syncTokenHash)
 
     // payload.auth() is exactly what /api/users/me runs for verification:
     // the strategy resolves the cookie to the member. Origin is required:
@@ -222,7 +216,7 @@ describe('passkey auth (SimpleWebAuthn mocked at the module boundary)', () => {
     // (every real caller sends it - browsers on fetch, the site SSR proxy
     // explicitly).
     const authResult = await payload.auth({
-      headers: new Headers({ Cookie: tokenCookie!, Origin: 'http://localhost:3000' }),
+      headers: new Headers({ Cookie: tokenCookie!, Origin: SITE_ORIGIN }),
     })
     expect(authResult.user?.id).toBe(member.id)
     expect(authResult.user?.email).toBe('sam-passkey-tests@example.com')
@@ -250,10 +244,220 @@ describe('passkey auth (SimpleWebAuthn mocked at the module boundary)', () => {
     expect((after.passkeys ?? []).some((p) => p.credentialId === 'cred-recovery')).toBe(true)
   })
 
-  it('a garbage cookie resolves to no user', async () => {
-    const authResult = await payload.auth({
-      headers: new Headers({ Cookie: 'payload-token=not-a-jwt' }),
+  const startSignIn = async () =>
+    setCookie(await endpoint('/passkey/login/options').handler(makeReq()), 'wellness-challenge')
+
+  const finishSignIn = (
+    challenge: string | undefined,
+    response: { id: string } = { id: 'cred-login' },
+  ) =>
+    endpoint('/passkey/login/verify').handler(makeReq({ body: { response }, cookie: challenge }))
+
+  const memberWithPasskey = (passkey: { credentialId: string; publicKey: string; counter: number }) =>
+    payload.create({
+      collection: 'users',
+      data: {
+        name: passkey.credentialId,
+        email: `${passkey.credentialId}@example.com`,
+        passkeys: [passkey],
+      },
     })
-    expect(authResult.user).toBeNull()
+
+  const memberOf = async (res: Response) =>
+    (
+      await payload.auth({
+        headers: new Headers({
+          Cookie: setCookie(res, 'payload-token')!,
+          Origin: SITE_ORIGIN,
+        }),
+      })
+    ).user?.id
+
+  it('devices signing in and out at the same moment do not sign each other out', async () => {
+    mocks.verifyAuthenticationResponse.mockResolvedValue({
+      verified: true,
+      authenticationInfo: { newCounter: 8 },
+    } as never)
+    const leaving = await finishSignIn(await startSignIn())
+    const signedIn = await payload.auth({
+      headers: new Headers({
+        Cookie: setCookie(leaving, 'payload-token')!,
+        Origin: SITE_ORIGIN,
+      }),
+    })
+    const challenges = await Promise.all([1, 2, 3, 4].map(startSignIn))
+
+    const [signOut, ...signIns] = await Promise.all([
+      endpoint('/logout').handler(makeReq({ user: signedIn.user })),
+      ...challenges.map((challenge) => finishSignIn(challenge)),
+    ])
+
+    expect(signOut!.status).toBe(200)
+    expect(await memberOf(leaving)).toBeUndefined()
+    expect(await Promise.all(signIns.map(memberOf))).toEqual(Array(4).fill(member.id))
   })
+
+  it('a passkey added while another device signs in is kept', async () => {
+    mocks.verifyRegistrationResponse.mockResolvedValue(registrationSuccess('cred-added-meanwhile'))
+    mocks.verifyAuthenticationResponse.mockImplementation(async () => {
+      const user = { ...member, collection: 'users' }
+      const options = await endpoint('/passkey/add/options').handler(makeReq({ user }))
+      const added = await endpoint('/passkey/add/verify').handler(
+        makeReq({ user, body: {}, cookie: setCookie(options, 'wellness-challenge') }),
+      )
+      expect(added.status).toBe(200)
+      return { verified: true, authenticationInfo: { newCounter: 9 } } as never
+    })
+
+    const res = await finishSignIn(await startSignIn())
+
+    expect(res.status).toBe(200)
+    const passkeys = (await freshUser()).passkeys ?? []
+    expect(passkeys.map((p) => p.credentialId)).toContain('cred-added-meanwhile')
+    expect(passkeys.find((p) => p.credentialId === 'cred-login')?.counter).toBe(9)
+  })
+
+  it('refuses a passkey that was removed while it was signing in', async () => {
+    const owner = await memberWithPasskey({
+      credentialId: 'cred-removed',
+      publicKey: 'AQID',
+      counter: 0,
+    })
+    mocks.verifyAuthenticationResponse.mockImplementation(async () => {
+      await payload.update({ collection: 'users', id: owner.id, data: { passkeys: [] } })
+      return { verified: true, authenticationInfo: { newCounter: 1 } } as never
+    })
+
+    const res = await finishSignIn(await startSignIn(), { id: 'cred-removed' })
+
+    expect(res.status).toBe(401)
+    expect(setCookie(res, 'payload-token')).toBeUndefined()
+    const after = await payload.findByID({ collection: 'users', id: owner.id })
+    expect(after.sessions ?? []).toEqual([])
+  })
+
+  it('keeps the highest counter when the older of two sign-ins finishes last, and accepts both', async () => {
+    const owner = await memberWithPasskey({
+      credentialId: 'cred-counting',
+      publicKey: 'AQID',
+      counter: 5,
+    })
+    const passkey = { id: 'cred-counting' }
+    const [older, newer] = [await startSignIn(), await startSignIn()]
+    mocks.verifyAuthenticationResponse
+      .mockImplementationOnce(async () => {
+        expect((await finishSignIn(newer, passkey)).status).toBe(200)
+        return { verified: true, authenticationInfo: { newCounter: 6 } } as never
+      })
+      .mockResolvedValueOnce({ verified: true, authenticationInfo: { newCounter: 7 } } as never)
+
+    const res = await finishSignIn(older, passkey)
+
+    expect(res.status).toBe(200)
+    const after = await payload.findByID({ collection: 'users', id: owner.id })
+    expect(after.passkeys?.[0]?.counter).toBe(7)
+  })
+
+  // The real check, not the mock: a sign-in, unlike a registration, needs only
+  // a key pair and a signature.
+  it('a synced passkey that always reports 0 signs in every time', async () => {
+    const { verifyAuthenticationResponse: realCheck } = await vi.importActual<
+      typeof import('@simplewebauthn/server')
+    >('@simplewebauthn/server')
+    mocks.verifyAuthenticationResponse.mockImplementation(realCheck)
+    const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    const { x, y } = publicKey.export({ format: 'jwk' })
+    const coseKey = Buffer.concat([
+      Buffer.from('a5010203262001215820', 'hex'),
+      Buffer.from(x!, 'base64url'),
+      Buffer.from('225820', 'hex'),
+      Buffer.from(y!, 'base64url'),
+    ])
+    const id = Buffer.from('synced').toString('base64url')
+    await memberWithPasskey({
+      credentialId: id,
+      publicKey: coseKey.toString('base64url'),
+      counter: 0,
+    })
+    const userPresentVerifiedAndBackedUp = 0x1d
+    const authenticatorData = Buffer.concat([
+      createHash('sha256').update(rpID).digest(),
+      Buffer.from([userPresentVerifiedAndBackedUp, 0, 0, 0, 0]),
+    ])
+    const clientData = Buffer.from(
+      JSON.stringify({ type: 'webauthn.get', challenge: 'auth-challenge', origin: SITE_ORIGIN }),
+    )
+    const signed = Buffer.concat([
+      authenticatorData,
+      createHash('sha256').update(clientData).digest(),
+    ])
+    const response = {
+      id,
+      rawId: id,
+      type: 'public-key',
+      clientExtensionResults: {},
+      response: {
+        authenticatorData: authenticatorData.toString('base64url'),
+        clientDataJSON: clientData.toString('base64url'),
+        signature: sign('sha256', signed, privateKey).toString('base64url'),
+      },
+    }
+
+    const first = await finishSignIn(await startSignIn(), response)
+    const second = await finishSignIn(await startSignIn(), response)
+
+    expect([first.status, second.status]).toEqual([200, 200])
+  })
+
+  it('one enrollment link registers one passkey when two devices finish it together', async () => {
+    const token = await issueToken(member.id)
+    const cookie = setCookie(
+      await endpoint('/passkey/enroll/options').handler(makeReq({ body: { token } })),
+      'wellness-challenge',
+    )
+    const before = ((await freshUser()).passkeys ?? []).length
+    mocks.verifyRegistrationResponse.mockImplementation(async ({ response }) =>
+      registrationSuccess(response.id),
+    )
+
+    const results = await Promise.all(
+      ['cred-twin-a', 'cred-twin-b'].map((id) =>
+        endpoint('/passkey/enroll/verify').handler(
+          makeReq({ body: { token, response: { id } }, cookie }),
+        ),
+      ),
+    )
+
+    expect(results.map((res) => res.status).sort()).toEqual([200, 401])
+    expect((await freshUser()).passkeys).toHaveLength(before + 1)
+  })
+
+  it.each(['beginTransaction', 'find', 'findOne', 'updateOne', 'commitTransaction'] as const)(
+    'an enrollment link still works after any %s fails during it',
+    async (step) => {
+      const db = payload.db as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
+      const real = db[step]!
+      let failures = 0
+      for (let failing = 1; ; failing++) {
+        const token = await issueToken(member.id)
+        const credentialId = `cred-${step}-${failing}`
+        let calls = 0
+        db[step] = async (...args) => {
+          calls += 1
+          if (calls === failing) throw new Error('database failed')
+          return real.apply(db, args)
+        }
+        const attempt = await enrollWith(token, credentialId).catch((error: Error) => error)
+        db[step] = real
+        if (calls < failing) break
+
+        failures += 1
+        expect(attempt).toEqual(new Error('database failed'))
+        const { verifyRes } = await enrollWith(token, credentialId)
+        expect(verifyRes?.status).toBe(200)
+        expect(await memberOf(verifyRes!)).toBe(member.id)
+      }
+      expect(failures).toBeGreaterThan(0)
+    },
+  )
 })

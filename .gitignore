@@ -1,3 +1,7 @@
 node_modules
 .env
 .DS_Store
+# Your team ID, bundle ID and domain (apps/ios/Config/Wellness.xcconfig).
+apps/ios/Config/*.local.xcconfig
+# The household's own workbooks and members file, where the seeds look by default.
+/docs/source-data/

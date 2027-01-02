@@ -21,7 +21,7 @@
 //     database - the gate runs it strictly between invocations.
 //  2. **A Local API read without `req` runs with `overrideAccess: true`.** This
 //     read deliberately bypasses access control, so it is never a substitute for
-//     an in-spec assertion. z-daily-view still asserts the restore itself; this
+//     an in-spec assertion. daily-view still asserts the restore itself; this
 //     is the second, independent check that no leak survived the invocation.
 //  3. **It therefore proves STATE, not reachability.** A value correct here can
 //     still be unreachable through the app.

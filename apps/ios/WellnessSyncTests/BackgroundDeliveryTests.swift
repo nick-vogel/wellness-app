@@ -18,51 +18,20 @@ struct BackgroundDeliveryTests {
         func increment() { value.withLock { $0 += 1 } }
     }
 
-    private final class Signal: Sendable {
-        private let state = Mutex<(signaled: Bool, waiters: [CheckedContinuation<Void, Never>])>((false, []))
-
-        func signal() {
-            let waiters = state.withLock { current -> [CheckedContinuation<Void, Never>] in
-                current.signaled = true
-                let pending = current.waiters
-                current.waiters.removeAll()
-                return pending
-            }
-            for waiter in waiters {
-                waiter.resume()
-            }
-        }
-
-        func wait() async {
-            await withCheckedContinuation { continuation in
-                let alreadySignaled = state.withLock { current -> Bool in
-                    if current.signaled { return true }
-                    current.waiters.append(continuation)
-                    return false
-                }
-                if alreadySignaled {
-                    continuation.resume()
-                }
-            }
-        }
-    }
-
     private func makeHarness(
         available: Bool = true,
         authorized: Bool = true,
         samples: Int = 1,
         tokens: InMemoryTokenStore = InMemoryTokenStore(),
         status: InMemoryStatusStore = InMemoryStatusStore(),
-        onJoinInFlight: (@Sendable () -> Void)? = nil
+        onWait: (@Sendable () -> Void)? = nil
     ) -> (
         registrar: FakeObserverRegistrar,
         backgroundTasks: FakeBackgroundTaskAssertion,
         authorizationStore: InMemoryAuthorizationRecordStore,
         source: FakeWeightSource,
-        dailyTotals: FakeDailyTotalsSource,
         client: FakeIngestClient,
         cursors: InMemoryCursorStore,
-        dailyCursors: InMemoryDailyTotalsCursorStore,
         status: InMemoryStatusStore,
         engine: SyncEngine,
         controller: BackgroundDeliveryController
@@ -71,29 +40,28 @@ struct BackgroundDeliveryTests {
         let backgroundTasks = FakeBackgroundTaskAssertion()
         let authorizationStore = InMemoryAuthorizationRecordStore(requested: authorized)
         let source = FakeWeightSource(count: samples)
-        let dailyTotals = FakeDailyTotalsSource()
         let client = FakeIngestClient()
         let cursors = InMemoryCursorStore()
-        let dailyCursors = InMemoryDailyTotalsCursorStore()
         let engine = SyncEngine(
             source: source,
-            dailyTotalsSource: dailyTotals,
+            dailyTotalsSource: FakeDailyTotalsSource(),
             client: client,
             cursors: cursors,
-            dailyTotalsCursors: dailyCursors,
+            dailyTotalsCursors: InMemoryDailyTotalsCursorStore(),
             tokens: tokens,
+            accounts: InMemoryConnectedAccountStore(),
             status: status,
             clock: FixedSyncClock(),
-            onJoinInFlight: onJoinInFlight
+            onWait: onWait
         )
         let controller = BackgroundDeliveryController(
             registrar: registrar,
             backgroundTasks: backgroundTasks,
-            trigger: engine,
+            engine: engine,
             statusStore: status,
             authorizationStore: authorizationStore
         )
-        return (registrar, backgroundTasks, authorizationStore, source, dailyTotals, client, cursors, dailyCursors, status, engine, controller)
+        return (registrar, backgroundTasks, authorizationStore, source, client, cursors, status, engine, controller)
     }
 
     @Test func startRegistersAllThreeTypesEnablesFrequenciesAndIsIdempotent() async {
@@ -170,6 +138,34 @@ struct BackgroundDeliveryTests {
         #expect(h.registrar.enableCalls.count == 3)
     }
 
+    // The errors carry a weight, as a stand-in for any health value one might hold.
+    @Test func failuresToStartBackgroundSyncAreLoggedByTypeAndCodeAlone() async {
+        func failure(_ code: Int) -> NSError {
+            NSError(domain: "test", code: code, userInfo: [NSLocalizedDescriptionKey: "81.4 kg"])
+        }
+        let h = makeHarness()
+        h.registrar.setEnableFailure(failure(71_401))
+        let lines = Mutex<[String]>([])
+        let controller = BackgroundDeliveryController(
+            registrar: h.registrar,
+            backgroundTasks: h.backgroundTasks,
+            engine: h.engine,
+            statusStore: h.status,
+            authorizationStore: h.authorizationStore,
+            logError: { line in lines.withLock { $0.append(line) } }
+        )
+
+        await controller.enableDelivery()
+        controller.handleObserverUpdate(error: failure(71_402)) {}
+
+        #expect(lines.withLock { $0 } == [
+            "Background delivery of HKQuantityTypeIdentifierBodyMass was not enabled, error 71401",
+            "Background delivery of HKQuantityTypeIdentifierActiveEnergyBurned was not enabled, error 71401",
+            "Background delivery of HKQuantityTypeIdentifierStepCount was not enabled, error 71401",
+            "The Health observer query failed, error 71402",
+        ])
+    }
+
     @Test func completionHandlerRunsOnceOnSuccessfulWake() async {
         let h = makeHarness()
         let calls = Counter()
@@ -233,15 +229,16 @@ struct BackgroundDeliveryTests {
         #expect(await h.client.received.isEmpty)
     }
 
-    @Test func overlappingWakeJoiningAnInFlightSyncCallsEachCompletionHandlerOnce() async {
+    @Test func aWakeForNewDataDuringASyncSendsItBeforeItsOneCompletionCall() async {
         let secondJoined = Signal()
-        let h = makeHarness(onJoinInFlight: { secondJoined.signal() })
+        let h = makeHarness(onWait: { secondJoined.signal() })
         await h.client.holdNextSend()
         let firstCalls = Counter()
         let secondCalls = Counter()
 
         let first = h.controller.handleObserverUpdate(error: nil) { firstCalls.increment() }
         await h.client.waitUntilHeld()
+        await h.source.add(1)
         let second = h.controller.handleObserverUpdate(error: nil) { secondCalls.increment() }
         await secondJoined.wait()
         await h.client.release()
@@ -251,9 +248,140 @@ struct BackgroundDeliveryTests {
 
         #expect(firstCalls.count == 1)
         #expect(secondCalls.count == 1)
-        #expect(await h.client.received.count == 1)
+        #expect(await h.client.received.map(\.weights.count) == [1, 1])
         #expect(h.backgroundTasks.endCount(at: 0) == 1)
         #expect(h.backgroundTasks.endCount(at: 1) == 1)
+    }
+
+    @Test func aWakeThatJoinsAnExpiredRunStillSendsItsData() async {
+        let joined = Signal()
+        let h = makeHarness(onWait: { joined.signal() })
+        await h.client.holdNextSend(ignoreCancellation: true)
+
+        let first = h.controller.handleObserverUpdate(error: nil) {}
+        await h.client.waitUntilHeld()
+        h.backgroundTasks.expire(at: 0)
+        await h.client.waitUntilCancelled()
+        let second = h.controller.handleObserverUpdate(error: nil) {}
+        await joined.wait()
+        await h.client.release()
+        await first?.value
+        await second?.value
+
+        #expect(h.cursors.load() == Data("1".utf8))
+        #expect(h.status.load().lastOutcome != .failed(.ingest(.unreachable)))
+    }
+
+    @Test func aWakeThatExpiresWhileItWaitsForARunningSyncStartsNoneOfItsOwn() async {
+        let joined = Signal()
+        let h = makeHarness(onWait: { joined.signal() })
+        await h.client.holdNextSend(ignoreCancellation: true)
+        let firstCalls = Counter()
+        let secondCalls = Counter()
+
+        let first = h.controller.handleObserverUpdate(error: nil) { firstCalls.increment() }
+        await h.client.waitUntilHeld()
+        let second = h.controller.handleObserverUpdate(error: nil) { secondCalls.increment() }
+        await joined.wait()
+        h.backgroundTasks.expire(at: 0)
+        h.backgroundTasks.expire(at: 1)
+        #expect(secondCalls.count == 1)
+        await h.client.waitUntilCancelled()
+        await h.client.release()
+        await first?.value
+        await second?.value
+
+        #expect(await h.client.received.count == 1)
+        #expect(firstCalls.count == 1)
+        #expect(secondCalls.count == 1)
+        #expect(h.backgroundTasks.endCount(at: 0) == 1)
+        #expect(h.backgroundTasks.endCount(at: 1) == 1)
+    }
+
+    // Nothing signals a cancel that never comes, so one on its way gets time to land.
+    private func letAnyCancelLand() async {
+        for _ in 0..<200 { await Task.yield() }
+    }
+
+    @Test func aWakeThatExpiresAfterItsRunEndedLeavesTheNextRunAlone() async {
+        let joined = Signal()
+        let h = makeHarness(onWait: { joined.signal() })
+        let calls = Counter()
+        await h.client.holdNextSend()
+        let wake = h.controller.handleObserverUpdate(error: nil) { calls.increment() }
+        await h.client.waitUntilHeld()
+        await h.source.add(1)
+        let foreground = Task { await h.engine.sync() }
+        await joined.wait()
+        await h.client.holdNextSend()
+        await h.client.release()
+        await h.client.waitUntilHeld()
+
+        h.backgroundTasks.expire(at: 0)
+        await letAnyCancelLand()
+        await h.client.release()
+
+        let outcome = await foreground.value
+        await wake?.value
+        #expect(outcome != .failed(.ingest(.unreachable)))
+        #expect(h.cursors.load() == Data("2".utf8))
+        #expect(calls.count == 1)
+        #expect(h.backgroundTasks.endCount() == 1)
+    }
+
+    @Test func aWakeThatExpiresWhileItWaitsCompletesAtOnceAndLeavesTheForegroundSyncRunning() async {
+        let joined = Signal()
+        let h = makeHarness(onWait: { joined.signal() })
+        let calls = Counter()
+        await h.client.holdNextSend()
+        let foreground = Task { await h.engine.sync() }
+        await h.client.waitUntilHeld()
+        let wake = h.controller.handleObserverUpdate(error: nil) { calls.increment() }
+        await joined.wait()
+
+        h.backgroundTasks.expire(at: 0)
+        #expect(calls.count == 1)
+        #expect(h.backgroundTasks.endCount() == 1)
+        await letAnyCancelLand()
+        await h.client.release()
+
+        let outcome = await foreground.value
+        await wake?.value
+        #expect(outcome != .failed(.ingest(.unreachable)))
+        #expect(h.cursors.load() == Data("1".utf8))
+        #expect(await h.client.received.count == 1)
+        #expect(calls.count == 1)
+        #expect(h.backgroundTasks.endCount() == 1)
+    }
+
+    @Test func aWakeThatExpiresInASharedRunCompletesAtOnceAndTheOtherCallerStillSyncs() async {
+        let joined = Signal()
+        let h = makeHarness(onWait: { joined.signal() })
+        let calls = Counter()
+        await h.client.holdNextSend()
+        let first = Task { await h.engine.sync() }
+        await h.client.waitUntilHeld()
+        await h.source.add(1)
+        let wake = h.controller.handleObserverUpdate(error: nil) { calls.increment() }
+        let foreground = Task { await h.engine.sync() }
+        await joined.wait(for: 2)
+        await h.client.holdNextSend()
+        await h.client.release()
+        await h.client.waitUntilHeld()
+
+        h.backgroundTasks.expire(at: 0)
+        #expect(calls.count == 1)
+        #expect(h.backgroundTasks.endCount() == 1)
+        await letAnyCancelLand()
+        await h.client.release()
+
+        _ = await first.value
+        let outcome = await foreground.value
+        await wake?.value
+        #expect(outcome != .failed(.ingest(.unreachable)))
+        #expect(h.cursors.load() == Data("2".utf8))
+        #expect(calls.count == 1)
+        #expect(h.backgroundTasks.endCount() == 1)
     }
 
     @Test func backgroundExpirationMidPostCallsCompletionOnceCancelsSyncAndKeepsCursors() async {
@@ -284,6 +412,23 @@ struct BackgroundDeliveryTests {
         await h.controller.handleObserverUpdate(error: nil) { retryCalls.increment() }?.value
         #expect(retryCalls.count == 1)
         #expect(h.cursors.load() == Data("1".utf8))
+    }
+
+    @Test(arguments: [true, false])
+    func theCompletionHandlerRunsBeforeTheBackgroundTaskEnds(expires: Bool) async {
+        let h = makeHarness()
+        await h.client.holdNextSend()
+        let tasksEndedAtCompletion = Mutex<Int?>(nil)
+
+        let wake = h.controller.handleObserverUpdate(error: nil) { [tasks = h.backgroundTasks] in
+            tasksEndedAtCompletion.withLock { $0 = tasks.endCount() }
+        }
+        await h.client.waitUntilHeld()
+        if expires { h.backgroundTasks.expire() } else { await h.client.release() }
+        await wake?.value
+
+        #expect(tasksEndedAtCompletion.withLock { $0 } == 0)
+        #expect(h.backgroundTasks.endCount() == 1)
     }
 
     @Test func protectedDataAvailableRetriesOnlyWhenLastFailureWasHealthLocked() async {

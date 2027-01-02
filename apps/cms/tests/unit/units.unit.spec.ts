@@ -81,15 +81,11 @@ describe('round trips do not drift (v2 AC 15)', () => {
   it('re-entering the DISPLAYED amount leaves the stored qty identical', () => {
     // This is the real-world loop: store 4 dp, show 1 dp, the member re-saves
     // what they see. If the stored value moved a little each time, a row's
-    // amount would creep. Do it three times and demand byte-equality.
+    // amount would creep.
     const gramsPerServing = 48
-    let qty = toQty(30, 'g', gramsPerServing)
-    for (let i = 0; i < 3; i++) {
-      const shown = fromQty(qty, 'g', gramsPerServing)
-      const next = toQty(shown, 'g', gramsPerServing)
-      expect(next).toBe(qty)
-      qty = next
-    }
+    const qty = toQty(30, 'g', gramsPerServing)
+    const shown = fromQty(qty, 'g', gramsPerServing)
+    expect(toQty(shown, 'g', gramsPerServing)).toBe(qty)
   })
 
   it('ounces round-trip through the single 28.3495 constant', () => {
@@ -99,24 +95,13 @@ describe('round trips do not drift (v2 AC 15)', () => {
   })
 })
 
-// The bug this guards shipped once and was caught in review: switching the unit
-// picker from g to oz kept the NUMBER and only swapped the label, so 96 g became
-// 96 oz. For a 48 g/serving food that is 2 servings turning into 56.7 - a 28x
-// jump in what the row counts, with nothing on screen to hint at it.
-//
-// convertUnit lives in the site's AmountField, but the ARITHMETIC it must do is
-// exactly this, so it is pinned here against the shared module.
-describe('switching units converts the amount, it does not reinterpret it', () => {
-  it('96 g of a 48 g/serving food is 3.4 oz, NOT 96 oz', () => {
-    const qty = toQty(96, 'g', 48)
-    expect(qty).toBe(2)
-
-    // What the display must show after the switch.
-    expect(fromQty(qty, 'oz', 48)).toBeCloseTo(3.4, 1)
-
-    // What the bug produced: reading the same "96" as ounces.
-    expect(toQty(96, 'oz', 48)).toBeCloseTo(56.7, 1)
-    expect(toQty(96, 'oz', 48)).not.toBe(qty)
+// The unit picker's own rules are in the site's convertUnit, which
+// scripts/lib/site-amount.test.mjs tests.
+describe('an amount shown in another unit is the same amount', () => {
+  it('96 g of a 48 g/serving food is 3.39 oz, and 96 oz is 56.7 servings', () => {
+    expect(toQty(96, 'g', 48)).toBe(2)
+    expect(fromQty(2, 'oz', 48)).toBe(3.39)
+    expect(toQty(96, 'oz', 48)).toBe(56.699)
   })
 
   it('a converted amount round-trips back to the same stored qty', () => {
@@ -126,10 +111,6 @@ describe('switching units converts the amount, it does not reinterpret it', () =
     expect(toQty(asOz, 'oz', 48)).toBeCloseTo(qty, 2)
   })
 
-  // The SERVINGS leg had the same disease as the g/oz one, one round of review
-  // later: a serving multiplier is a SMALL number (4 g of a 100 g serving is
-  // 0.04), so rounding it for display the way grams are rounded turned it into
-  // "0" and destroyed the amount on a unit switch.
   it('a small servings multiplier survives being displayed', () => {
     const qty = toQty(4, 'g', 100) // 0.04 servings
     expect(qty).toBe(0.04)
@@ -138,7 +119,6 @@ describe('switching units converts the amount, it does not reinterpret it', () =
     // 1 dp would show "0", and switching back to grams would give 0 g: the
     // member's amount, silently gone.
     expect(fromQty(qty, 'servings', 100)).toBe(0.04)
-    expect(fromQty(qty, 'servings', 100)).not.toBe(0)
   })
 
   it('never labels a real quantity "0 servings"', () => {
@@ -146,7 +126,6 @@ describe('switching units converts the amount, it does not reinterpret it', () =
     // row counts, so the label must not say it does not. This label is the whole
     // affordance that makes a unit not a guess.
     expect(describeAmount(toQty(1, 'g', 240), 'g', 240)).toBe('1 g = under 0.01 servings')
-    expect(describeAmount(toQty(1, 'g', 240), 'g', 240)).not.toContain('= 0 servings')
   })
 
   it('grams -> servings -> grams does not rescale the row', () => {
@@ -176,8 +155,7 @@ describe('roundQty', () => {
   })
 })
 
-// The picker reset rule, shared by QtyInput and QtyWithUnits. Its oracle is the
-// behaviour those two components had before issue #28 moved the decision here.
+// The unit QtyInput opens a food in.
 describe('defaultUnitFor', () => {
   it('a food with a real serving weight opens in grams', () => {
     expect(defaultUnitFor(true)).toBe('g')

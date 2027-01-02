@@ -3,8 +3,7 @@ import config from '@/payload.config'
 
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { User } from '@/payload-types'
-import { createSessionCookie } from '@/lib/auth/sessions'
-import { cookiePair, restCall } from './helpers/rest'
+import { restCall, signedInUser } from './helpers/rest'
 
 // wellness#56 sync token management: POST /api/health-sync/token creates or
 // rotates, DELETE revokes. Only the token's SHA-256 is stored, the plaintext
@@ -34,16 +33,16 @@ const createToken = async (cookie: string) => restCall('POST', 'health-sync/toke
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
-  alex = await payload.create({
-    collection: 'users',
-    data: { name: 'Token Alex', email: 'sync-token-alex@example.com', role: 'admin' },
-  })
-  sam = await payload.create({
-    collection: 'users',
-    data: { name: 'Token Sam', email: 'sync-token-sam@example.com', role: 'member' },
-  })
-  alexCookie = cookiePair(await createSessionCookie(payload, alex))
-  samCookie = cookiePair(await createSessionCookie(payload, sam))
+  ;({ user: alex, cookie: alexCookie } = await signedInUser(payload, {
+    name: 'Token Alex',
+    email: 'sync-token-alex@example.com',
+    role: 'admin',
+  }))
+  ;({ user: sam, cookie: samCookie } = await signedInUser(payload, {
+    name: 'Token Sam',
+    email: 'sync-token-sam@example.com',
+    role: 'member',
+  }))
 })
 
 describe('POST /api/health-sync/token', () => {
@@ -59,6 +58,14 @@ describe('POST /api/health-sync/token', () => {
     expect(row.syncToken?.tokenHash).toBe(await sha256Hex(token))
     expect(row.syncToken?.createdAt).toBe(res.body.createdAt)
     expect(JSON.stringify(row)).not.toContain(token.slice('wsync_'.length))
+  })
+
+  it('names the member the token belongs to, by id and name alone', async () => {
+    const forSam = await createToken(samCookie)
+    const forAlex = await createToken(alexCookie)
+
+    expect(forSam.body.member).toEqual({ id: sam.id, name: 'Token Sam' })
+    expect(forAlex.body.member).toEqual({ id: alex.id, name: 'Token Alex' })
   })
 
   it('rotates: a second create replaces the stored hash with the new token’s', async () => {
@@ -81,13 +88,15 @@ describe('POST /api/health-sync/token', () => {
 })
 
 describe('DELETE /api/health-sync/token', () => {
-  it('clears the hash and createdAt but keeps lastSyncedAt', async () => {
+  it('refuses a token that has synced, clears the hash and createdAt, and keeps lastSyncedAt', async () => {
     const created = await createToken(samCookie)
-    const synced = await restCall('POST', 'health-sync/ingest', {
-      bearer: created.body.token as string,
-      origin: null,
-      body: {},
-    })
+    const sync = () =>
+      restCall('POST', 'health-sync/ingest', {
+        bearer: created.body.token as string,
+        origin: null,
+        body: {},
+      })
+    const synced = await sync()
     expect(synced.status).toBe(200)
     const lastSyncedAt = synced.body.syncedAt as string
 
@@ -95,6 +104,7 @@ describe('DELETE /api/health-sync/token', () => {
 
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ revoked: true })
+    expect((await sync()).status).toBe(401)
     const row = await storedRow(sam.id)
     expect(row.syncToken?.tokenHash ?? null).toBeNull()
     expect(row.syncToken?.createdAt ?? null).toBeNull()
@@ -130,6 +140,26 @@ describe('syncToken fields on the users collection', () => {
     }
   })
 
+  // The query is the iPhone app's (WebBridge.swift). A missing lastSyncedAt
+  // reads there as a lost database, and every reconnect would start over.
+  it('gives the iPhone app’s own /me query the id, the name and the exact last sync alone', async () => {
+    const query = 'users/me?depth=0&select[name]=true&select[syncToken][lastSyncedAt]=true'
+    const created = await createToken(samCookie)
+    const synced = await restCall('POST', 'health-sync/ingest', {
+      bearer: created.body.token as string,
+      origin: null,
+      body: {},
+    })
+
+    const signedIn = await restCall('GET', query, { cookie: samCookie })
+    const signedOut = await restCall('GET', query)
+
+    expect(signedIn.body.user).toMatchObject({ id: sam.id, name: 'Token Sam' })
+    expect(signedIn.body.user.syncToken).toEqual({ lastSyncedAt: synced.body.syncedAt })
+    expect(signedIn.body.user).not.toHaveProperty('email')
+    expect([signedOut.status, signedOut.body.user]).toEqual([200, null])
+  })
+
   it('ignores a syncToken body on PATCH /api/users/:id, from the owner and from the admin role', async () => {
     await createToken(samCookie)
     const before = (await storedRow(sam.id)).syncToken
@@ -149,29 +179,17 @@ describe('syncToken fields on the users collection', () => {
     expect((await storedRow(sam.id)).syncToken).toEqual(before)
   })
 
-  it('keeps the token through a profile edit and a new sign-in session', async () => {
+  it('keeps the token when the member turns on the weight tracker', async () => {
     const created = await createToken(samCookie)
 
-    await restCall('PATCH', `users/${sam.id}`, {
+    const saved = await restCall('PATCH', `users/${sam.id}`, {
       cookie: samCookie,
       body: { weightTrackerEnabled: true },
     })
-    await createSessionCookie(payload, await storedRow(sam.id))
 
-    expect((await storedRow(sam.id)).syncToken?.tokenHash).toBe(
-      await sha256Hex(created.body.token),
-    )
-  })
-
-  it('still refuses REST POST /api/users, so no signup path appears', async () => {
-    const anon = await restCall('POST', 'users', {
-      body: { name: 'Stranger', email: 'sync-stranger@example.com' },
-    })
-    const signedIn = await restCall('POST', 'users', {
-      cookie: alexCookie,
-      body: { name: 'Third', email: 'sync-third@example.com' },
-    })
-    expect(anon.status).toBe(403)
-    expect(signedIn.status).toBe(403)
+    expect(saved.status).toBe(200)
+    const row = await storedRow(sam.id)
+    expect(row.weightTrackerEnabled).toBe(true)
+    expect(row.syncToken?.tokenHash).toBe(await sha256Hex(created.body.token))
   })
 })

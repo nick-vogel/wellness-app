@@ -1,15 +1,14 @@
-// AC 15 spot-check: diff the imported workout data against a FRESH parse of
-// Workout Plans.xlsx (same canonicalization module as the seed, so no false
-// mismatches). Covers all six day templates and all four week programs -
-// stronger than the gate's 2+2 floor - and explicitly proves the
-// shared-template case: "A Legs" under "A week 5x5" and "C week 3x8-12" must
-// reference the SAME template doc while the schemes differ. Run via
+// Diffs the imported workout data against a fresh parse of Workout Plans.xlsx:
+// the library, every day template and every week program. Each program's days
+// are compared by template id, so programs that share a template are proved to
+// share the one document. An edit made in the app shows as a mismatch. Run via
 // `pnpm --filter @wellness/cms verify:workouts`. Exits nonzero on any diff.
 import path from 'path'
 
 import { getPayload } from 'payload'
 import config from '@payload-config'
 
+import { findByName } from './lookup'
 import { describeSeedDataDir, resolveSeedDataDir } from './seed-data'
 import { parseWorkoutWorkbook } from './workouts-parser'
 
@@ -32,19 +31,6 @@ const check = (label: string, ok: boolean, detail?: string) => {
   }
 }
 
-// --- categories + library ----------------------------------------------------
-console.log('categories:')
-for (const category of parsed.categories) {
-  const found = await payload.find({
-    collection: 'exercise-categories',
-    where: { name: { equals: category.name } },
-    limit: 1,
-    depth: 0,
-  })
-  check(`category "${category.name}" exists`, found.docs.length === 1)
-}
-
-console.log('exercise library:')
 const exerciseNameById = new Map<number, string>()
 const exerciseCategoryById = new Map<number, number>()
 const allExercises = await payload.find({ collection: 'exercises', limit: 1000, depth: 0 })
@@ -58,14 +44,10 @@ for (const doc of allExercises.docs) {
 const exerciseIdByName = new Map(
   [...exerciseNameById.entries()].map(([id, name]) => [name, id]),
 )
+console.log('categories and their exercises:')
 for (const category of parsed.categories) {
-  const categoryDoc = await payload.find({
-    collection: 'exercise-categories',
-    where: { name: { equals: category.name } },
-    limit: 1,
-    depth: 0,
-  })
-  const categoryId = categoryDoc.docs[0]?.id
+  const categoryId = (await findByName(payload, 'exercise-categories', category.name))?.id
+  check(`category "${category.name}" exists`, categoryId !== undefined)
   for (const name of category.exercises) {
     const id = exerciseIdByName.get(name)
     check(
@@ -75,21 +57,14 @@ for (const category of parsed.categories) {
   }
 }
 
-// --- day templates: exercises AND order --------------------------------------
 console.log('day templates (exercises, order):')
 const templateIdByName = new Map<string, number>()
 for (const template of parsed.dayTemplates) {
-  const found = await payload.find({
-    collection: 'workout-day-templates',
-    where: { name: { equals: template.name } },
-    limit: 1,
-    depth: 0,
-  })
-  if (found.docs.length === 0) {
+  const doc = await findByName(payload, 'workout-day-templates', template.name)
+  if (!doc) {
     check(`day template "${template.name}" exists`, false)
     continue
   }
-  const doc = found.docs[0]
   templateIdByName.set(template.name, doc.id)
   const stored = (doc.exercises ?? []).map((row) =>
     exerciseNameById.get(typeof row.exercise === 'object' ? row.exercise.id : row.exercise),
@@ -101,29 +76,16 @@ for (const template of parsed.dayTemplates) {
   )
 }
 
-// --- week programs: day lists (order) AND scheme ------------------------------
 console.log('week programs (days, order, scheme):')
-const programDocByName = new Map<string, { days: number[]; sets?: number; reps?: string }>()
 for (const program of parsed.programs) {
-  const found = await payload.find({
-    collection: 'week-programs',
-    where: { name: { equals: program.name } },
-    limit: 1,
-    depth: 0,
-  })
-  if (found.docs.length === 0) {
+  const doc = await findByName(payload, 'week-programs', program.name)
+  if (!doc) {
     check(`week program "${program.name}" exists`, false)
     continue
   }
-  const doc = found.docs[0]
   const storedDays = (doc.days ?? []).map((row) =>
     typeof row.day === 'object' ? row.day.id : row.day,
   )
-  programDocByName.set(program.name, {
-    days: storedDays,
-    sets: doc.scheme?.sets,
-    reps: doc.scheme?.reps,
-  })
   const expectedDays = program.days.map((day) => templateIdByName.get(day.templateName))
   check(
     `program "${program.name}" day list matches the sheet (order included)`,
@@ -135,37 +97,12 @@ for (const program of parsed.programs) {
   )
 }
 
-// --- the shared-template proof (gate requirement) ------------------------------
-console.log('shared template under two programs:')
-const aWeek = programDocByName.get('A week 5x5')
-const cWeek = programDocByName.get('C week 3x8-12')
-const aLegsId = templateIdByName.get('A Legs')
-check(
-  '"A Legs" is the SAME doc in "A week 5x5" and "C week 3x8-12"',
-  aWeek !== undefined &&
-    cWeek !== undefined &&
-    aLegsId !== undefined &&
-    aWeek.days.includes(aLegsId) &&
-    cWeek.days.includes(aLegsId),
-)
-check(
-  'the two programs carry DIFFERENT schemes (per-program, not per-template)',
-  aWeek?.sets === 5 && aWeek?.reps === '5' && cWeek?.sets === 3 && cWeek?.reps === '8-12',
-)
-
-// --- cardio extras ------------------------------------------------------------
 console.log('cardio extras:')
 for (const name of ['Walk', 'Run']) {
-  const found = await payload.find({
-    collection: 'exercises',
-    where: { name: { equals: name } },
-    limit: 1,
-    depth: 0,
-  })
-  check(`cardio exercise "${name}" exists with kind cardio`, found.docs[0]?.kind === 'cardio')
+  const exercise = await findByName(payload, 'exercises', name)
+  check(`cardio exercise "${name}" exists with kind cardio`, exercise?.kind === 'cardio')
 }
 
-// --- result -------------------------------------------------------------------
 console.log(`=== verify-workouts: ${checks - failures.length}/${checks} checks clean ===`)
 if (failures.length > 0) {
   console.error(`${failures.length} mismatch(es):`)

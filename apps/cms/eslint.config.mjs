@@ -24,7 +24,7 @@ const eslintConfig = [
     },
   },
   {
-    ignores: ['.next/', 'src/payload-types.ts'],
+    ignores: ['.next/', '.next-e2e/', 'src/payload-types.ts'],
   },
 ]
 

@@ -3,51 +3,61 @@ import config from '@/payload.config'
 
 import { describe, it, beforeAll, expect } from 'vitest'
 import type { User } from '@/payload-types'
+import { restCall, signedInUser } from './helpers/rest'
 
 let payload: Payload
+let admin: User
+let adminCookie: string
 let member: User
+let memberCookie: string
 
 describe('users access control (invite-only)', () => {
   beforeAll(async () => {
     const payloadConfig = await config
     payload = await getPayload({ config: payloadConfig })
     // System-level create stands in for the seed script (the only account source).
-    member = await payload.create({
-      collection: 'users',
-      data: { name: 'Alex', email: 'alex@example.com' },
-    })
+    ;({ user: admin, cookie: adminCookie } = await signedInUser(payload, {
+      name: 'Alex',
+      email: 'alex@example.com',
+      role: 'admin',
+    }))
+    ;({ user: member, cookie: memberCookie } = await signedInUser(payload, {
+      name: 'Sam',
+      email: 'users-access-member@example.com',
+      role: 'member',
+    }))
   })
 
   it('rejects create as anonymous', async () => {
-    await expect(
-      payload.create({
-        collection: 'users',
-        data: { name: 'Intruder', email: 'intruder@example.com' },
-        overrideAccess: false,
-      }),
-    ).rejects.toThrow()
+    const res = await restCall('POST', 'users', {
+      body: { name: 'Intruder', email: 'intruder@example.com' },
+    })
+    expect(res.status).toBe(403)
   })
 
-  it('rejects create as a signed-in member', async () => {
-    await expect(
-      payload.create({
-        collection: 'users',
-        data: { name: 'Third Wheel', email: 'third@example.com' },
-        user: member,
-        overrideAccess: false,
-      }),
-    ).rejects.toThrow()
+  it.each([
+    ['admin', () => adminCookie],
+    ['member', () => memberCookie],
+  ])('rejects create as a signed-in %s', async (role, cookie) => {
+    const res = await restCall('POST', 'users', {
+      cookie: cookie(),
+      body: { name: 'Third Wheel', email: `third-${role}@example.com` },
+    })
+    expect(res.status).toBe(403)
   })
 
-  it('rejects delete for everyone, member included', async () => {
+  it.each([
+    ['admin', () => admin],
+    ['member', () => member],
+  ])('rejects delete, even of their own row, as a signed-in %s', async (_, self) => {
     await expect(
       payload.delete({
         collection: 'users',
-        id: member.id,
-        user: member,
+        id: self().id,
+        user: self(),
         overrideAccess: false,
       }),
-    ).rejects.toThrow()
+    ).rejects.toMatchObject({ status: 403 })
   })
 
   it('rejects anonymous reads', async () => {
@@ -81,15 +91,19 @@ describe('users roles: cross-member editing without self-promotion', () => {
     })
   })
 
-  it('a plain member still edits their OWN targets', async () => {
+  it('a plain member still edits their OWN targets and tracking mode', async () => {
     const updated = await payload.update({
       collection: 'users',
       id: other.id,
-      data: { macroTargets: { calories: 1550, protein: 95, carbs: 120, fat: 50 } },
+      data: {
+        macroTargets: { calories: 1550, protein: 95, carbs: 120, fat: 50 },
+        trackingMode: 'calories',
+      },
       user: other,
       overrideAccess: false,
     })
     expect(updated.macroTargets?.calories).toBe(1550)
+    expect(updated.trackingMode).toBe('calories')
   })
 
   it("a plain member cannot touch the OTHER member's row", async () => {
@@ -101,53 +115,21 @@ describe('users roles: cross-member editing without self-promotion', () => {
         user: other,
         overrideAccess: false,
       }),
-    ).rejects.toThrow()
+    ).rejects.toMatchObject({ status: 403 })
   })
 
-  it("an admin edits the other member's targets (the point of the role)", async () => {
+  it("an admin edits the other member's targets and tracking mode (the point of the role)", async () => {
     const updated = await payload.update({
       collection: 'users',
       id: other.id,
-      data: { macroTargets: { calories: 1600, protein: 100, carbs: 130, fat: 55 } },
+      data: {
+        macroTargets: { calories: 1600, protein: 100, carbs: 130, fat: 55 },
+        trackingMode: 'macros',
+      },
       user: admin,
       overrideAccess: false,
     })
     expect(updated.macroTargets?.protein).toBe(100)
-  })
-
-  it('a plain member changes their own tracking mode (wellness#50)', async () => {
-    const updated = await payload.update({
-      collection: 'users',
-      id: other.id,
-      data: { trackingMode: 'calories' },
-      user: other,
-      overrideAccess: false,
-    })
-    expect(updated.trackingMode).toBe('calories')
-  })
-
-  it("a plain member cannot change the other member's tracking mode", async () => {
-    await expect(
-      payload.update({
-        collection: 'users',
-        id: admin.id,
-        data: { trackingMode: 'calories' },
-        user: other,
-        overrideAccess: false,
-      }),
-    ).rejects.toThrow()
-    const reread = await payload.findByID({ collection: 'users', id: admin.id, depth: 0 })
-    expect(reread.trackingMode).toBe('macros')
-  })
-
-  it("an admin changes the other member's tracking mode", async () => {
-    const updated = await payload.update({
-      collection: 'users',
-      id: other.id,
-      data: { trackingMode: 'macros' },
-      user: admin,
-      overrideAccess: false,
-    })
     expect(updated.trackingMode).toBe('macros')
   })
 

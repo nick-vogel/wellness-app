@@ -141,9 +141,5 @@ export const describeAmount = (
  * The unit an entry box opens in for a given food. Grams where the food has a
  * real serving weight, servings where it does not (AC 14 leaves that food no
  * picker at all).
- *
- * Here rather than in the two entry components because both of them reset the
- * picker to it when the chosen food changes, and a second copy of "the default
- * is grams" is exactly how the two boxes would come to disagree.
  */
 export const defaultUnitFor = (real: boolean): Unit => (real ? 'g' : 'servings')

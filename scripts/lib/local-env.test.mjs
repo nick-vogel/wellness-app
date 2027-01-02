@@ -115,14 +115,10 @@ describe('expectedNames', () => {
 describe('auditLocalEnv', () => {
   const expected = ['A', 'B']
 
-  it('passes when every expected name arrived', () => {
+  // An empty value still counts: a name set to nothing is a choice, not a gap.
+  it('passes when every expected name arrived, an empty one too', () => {
     const audit = auditLocalEnv({ expected, env: { A: '1', B: '' } })
     assert.deepEqual(audit, { ok: true, expectedCount: 2, missing: [], laneNames: [], quoted: [] })
-  })
-
-  // An empty value still counts: a name set to nothing is a choice, not a gap.
-  it('counts an empty value as present', () => {
-    assert.deepEqual(auditLocalEnv({ expected, env: { A: '', B: '' } }).missing, [])
   })
 
   it('fails on a missing name, and names it', () => {
@@ -163,9 +159,8 @@ describe('strayNames', () => {
   const startNames = ['PATH', 'HOME']
   const expected = ['DATABASE_URL']
 
-  // whole-christianity's first `local.env` kept an old `; DATABASE_URL=` line
-  // from an app's `.env` as a name of its own. `sh` passes such a name through, and nothing
-  // reads it.
+  // SOPS keeps an old `; DATABASE_URL=` line from an app's `.env` as a name of
+  // its own. `sh` passes such a name through, and nothing reads it.
   it('names what the child holds that it did not start with and no app expects', () => {
     const childNames = ['PATH', 'HOME', 'DATABASE_URL', '; DATABASE_URL', 'OLD_NAME']
     assert.deepEqual(strayNames({ childNames, startNames, expected }), ['; DATABASE_URL', 'OLD_NAME'])
@@ -253,6 +248,7 @@ describe('the scripts that need values run through the env wrapper', () => {
   for (const [name, profile] of [
     ['dev', 'dev'],
     ['test:e2e', 'test:e2e'],
+    ['test:e2e:full', 'test:e2e:full'],
     ['build:local', 'build'],
     ['start:local', 'start'],
     ['generate:importmap', 'generate:importmap'],
@@ -291,7 +287,6 @@ describe('the scripts that need values run through the env wrapper', () => {
       'typecheck',
       'test:unit',
       'test:int',
-      'pretest:int',
       'seed:users',
       'enroll',
       'seed:nutrition',
@@ -304,6 +299,16 @@ describe('the scripts that need values run through the env wrapper', () => {
       ['dev', ...bare].map((n) => wrapped('cms', n)),
       [true, ...bare.map(() => false)],
     )
+  })
+
+  // Only the wrapper decrypts. An outside clone and CI have no secrets repo.
+  it('calls sops from no script of either app', () => {
+    for (const app of ['cms', 'site']) {
+      assert.deepEqual(
+        Object.entries(scriptsOf(app)).filter(([, line]) => /\bsops\b|secrets\//.test(line)),
+        [],
+      )
+    }
   })
 
   // The site reads no value the secrets repo holds.
@@ -327,13 +332,16 @@ describe('the e2e CMS server', () => {
     assert.equal(commands.length, 2)
   })
 
-  it('runs the bare next dev on the lane port, not pnpm dev', () => {
-    assert.equal(commands[0], '`cross-env NODE_OPTIONS=--no-deprecation next dev -p ${CMS_PORT}`')
+  it('runs the bare next start or next dev on the lane port', () => {
+    assert.equal(
+      commands[0],
+      "`cross-env NODE_OPTIONS=--no-deprecation next ${process.env.E2E_CMS_BUILD ? 'start' : 'dev'} -p ${CMS_PORT}`",
+    )
   })
 
   it('runs no webServer through a wrapped CMS script', () => {
     for (const command of commands) {
-      assert.doesNotMatch(command, /with-env|pnpm (run )?dev/)
+      assert.doesNotMatch(command, /with-env|pnpm (run )?(dev|start:local)/)
     }
   })
 })

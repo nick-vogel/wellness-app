@@ -1,24 +1,14 @@
 import { APIError, type CollectionConfig, type Where } from 'payload'
 
-import { FUTURE_RECORDED_AT_ALLOWANCE_MS, MIN_WEIGHT_KG } from '../lib/weight'
-
-const idOf = (value: unknown): string | number | undefined => {
-  if (value && typeof value === 'object' && 'id' in value) {
-    return (value as { id: string | number }).id
-  }
-  return value as string | number | undefined
-}
-
-const parseTimestampIso = (value: unknown): string | null => {
-  if (value instanceof Date) {
-    return Number.isFinite(value.getTime()) ? value.toISOString() : null
-  }
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = new Date(value)
-    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null
-  }
-  return null
-}
+import { idOf } from '../lib/idOf'
+import { lockRow } from '../lib/lockRow'
+import {
+  BAD_TIME_REFUSAL,
+  FUTURE_RECORDED_AT_ALLOWANCE_MS,
+  MIN_WEIGHT_KG,
+  SAME_TIME_REFUSAL,
+  parseTimestampIso,
+} from '../lib/weight'
 
 // Per-member weight readings (wellness#53). Stored in kilograms with a
 // compound unique index on (member, recordedAt, source) so #56 Apple Health
@@ -62,6 +52,19 @@ export const WeightReadings: CollectionConfig = {
     delete: ({ req }) => (req.user ? { member: { equals: req.user.id } } : false),
   },
   hooks: {
+    // Payload 3.97.0 reads the row and removes its open-edit document before it
+    // writes. A writer that takes the row any later can deadlock with another,
+    // and one that loses to a delete fails with a TypeError.
+    beforeOperation: [
+      async ({ args, operation, req }) => {
+        if ((operation !== 'update' && operation !== 'delete') || !req.transactionID) return
+        // Payload answers an id no row can have. Here it would fail the query.
+        const rowId = Number((args as { id?: number | string }).id)
+        if (Number.isInteger(rowId) && Math.abs(rowId) < 2 ** 31) {
+          await lockRow(req, 'weight_readings', rowId)
+        }
+      },
+    ],
     afterDelete: [
       async ({ doc, req }) => {
         // A member deleting their own Apple Health reading (in /admin or over
@@ -76,6 +79,7 @@ export const WeightReadings: CollectionConfig = {
             and: [{ member: { equals: member } }, { recordedAt: { equals: doc.recordedAt } }],
           },
           limit: 1,
+          pagination: false,
           depth: 0,
           req,
           overrideAccess: false,
@@ -113,32 +117,19 @@ export const WeightReadings: CollectionConfig = {
           throw new APIError("A reading's source can't be changed.", 403)
         }
 
-        const weightKg = data.weightKg === undefined ? originalDoc?.weightKg : data.weightKg
+        const { weightKg } = data
         if (weightKg !== undefined && (typeof weightKg !== 'number' || !Number.isFinite(weightKg) || weightKg <= 0)) {
           throw new APIError('weightKg must be a positive finite number.', 400)
         }
 
-        const rawRecordedAt =
-          data.recordedAt === undefined ? originalDoc?.recordedAt : data.recordedAt
-        let normalizedRecordedAt: string | undefined
-        if (rawRecordedAt !== undefined) {
-          const parsed = parseTimestampIso(rawRecordedAt)
-          if (!parsed) {
-            throw new APIError('recordedAt must be a valid timestamp.', 400)
+        if (data.recordedAt !== undefined) {
+          const recordedAt = parseTimestampIso(data.recordedAt)
+          if (!recordedAt) {
+            throw new APIError(BAD_TIME_REFUSAL, 400)
           }
-          normalizedRecordedAt = parsed
-          if (data.recordedAt !== undefined) {
-            data.recordedAt = parsed
-          }
+          data.recordedAt = recordedAt
 
-          const originalRecordedAt = parseTimestampIso(originalDoc?.recordedAt)
-          const recordedAtChanged =
-            operation === 'create' ||
-            (data.recordedAt !== undefined && normalizedRecordedAt !== originalRecordedAt)
-          if (
-            recordedAtChanged &&
-            new Date(normalizedRecordedAt).getTime() > Date.now() + FUTURE_RECORDED_AT_ALLOWANCE_MS
-          ) {
+          if (new Date(recordedAt).getTime() > Date.now() + FUTURE_RECORDED_AT_ALLOWANCE_MS) {
             throw new APIError(
               'Weight readings cannot be dated in the future. Choose a current or earlier date and time.',
               400,
@@ -146,21 +137,34 @@ export const WeightReadings: CollectionConfig = {
           }
         }
 
+        const { recordedAt, source } = data
         const member = idOf(data.member) ?? idOf(originalDoc?.member)
-        const source = data.source ?? originalDoc?.source ?? 'manual'
-        if (member === undefined || !normalizedRecordedAt || !source) return data
+        if (member == null || !recordedAt || !source) return data
+        // A row that keeps its identity is already the only one with it. Payload
+        // duplicates a row as a create with originalDoc set, so that still looks.
+        // Both times are ISO text: parsed above, and as Payload 3.97.0 reads the
+        // column.
+        if (
+          operation === 'update' &&
+          String(member) === String(idOf(originalDoc?.member)) &&
+          recordedAt === originalDoc?.recordedAt &&
+          source === originalDoc?.source
+        ) {
+          return data
+        }
 
         const existing = await req.payload.find({
           collection: 'weight-readings',
           where: {
             and: [
               { member: { equals: member } },
-              { recordedAt: { equals: normalizedRecordedAt } },
+              { recordedAt: { equals: recordedAt } },
               { source: { equals: source } },
               ...(originalDoc?.id ? [{ id: { not_equals: originalDoc.id } }] : []),
             ],
           },
           limit: 1,
+          pagination: false,
           depth: 0,
           req,
           // Keep authenticated duplicate checks scoped to the caller's own rows
@@ -168,10 +172,7 @@ export const WeightReadings: CollectionConfig = {
           overrideAccess: !req.user,
         })
         if (existing.docs.length > 0) {
-          throw new APIError(
-            'A weight reading for this (member, recordedAt, source) already exists.',
-            400,
-          )
+          throw new APIError(SAME_TIME_REFUSAL, 400)
         }
         return data
       },

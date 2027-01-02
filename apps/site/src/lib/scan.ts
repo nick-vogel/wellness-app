@@ -1,14 +1,14 @@
 import type { ScanPrefill } from '@wellness/open-food-facts'
 
+import type { FoodAllergens } from '@/components/allergens'
 import { api } from '@/lib/api'
 
 // The ONE lookup path (docs/adr/0001-allergen-data-source.md, epic #25).
 //
-// The browser no longer calls Open Food Facts. It posts the barcode to the cms,
-// which performs the lookup, records the scan, and answers with the reading, the
-// earlier check of the same packet, and the id of any food that already carries
-// the barcode. One request, so a reading can never arrive with no history entry
-// behind it.
+// The browser posts the barcode to the cms, which asks Open Food Facts, records
+// the scan, and answers with the reading, the earlier check of the same packet,
+// and the id of any food that already carries the barcode. One request, so a
+// reading can never arrive with no history entry behind it.
 //
 // Both scan surfaces call this: the daily view's "Add an item" scan and the
 // `/scan` screen. A second lookup path would be a second set of rules about what
@@ -18,17 +18,28 @@ import { api } from '@/lib/api'
 export type PreviousCheck = {
   at: string
   member: string | null
-  productName: string | null
+}
+
+/** A food as the day page's list has it. */
+export type FoodOption = {
+  id: number
+  name: string
+  isCombo?: boolean
+  barcode?: string | null
+  gramsPerServing?: number | null
+  /** Recorded from Open Food Facts at scan time; derived for a combo. */
+  allergens?: FoodAllergens
 }
 
 export type ScanLookup =
   | {
       ok: true
-      scanId: number
       prefill: ScanPrefill | null
       /** `miss` means Open Food Facts genuinely has no data for this barcode. */
       reason: 'miss' | null
       existingFoodId: number | null
+      /** That food's row, when the page that scanned has it. */
+      existingFood?: FoodOption
       previous: PreviousCheck | null
     }
   | {
@@ -36,10 +47,7 @@ export type ScanLookup =
       // nothing was recorded and nothing may be reported as "not in the database".
       ok: false
       reason: 'rate-limited' | 'error'
-      message: string
     }
-
-const UNREACHABLE = 'We could not reach the food database, so we did not get an answer.'
 
 export const lookUpBarcode = async (barcode: string): Promise<ScanLookup> => {
   let res: Response
@@ -50,23 +58,17 @@ export const lookUpBarcode = async (barcode: string): Promise<ScanLookup> => {
       body: JSON.stringify({ barcode }),
     })
   } catch {
-    return { ok: false, reason: 'error', message: UNREACHABLE }
+    return { ok: false, reason: 'error' }
   }
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
 
   if (!res.ok) {
-    const reason = data.reason === 'rate-limited' ? 'rate-limited' : 'error'
-    return {
-      ok: false,
-      reason,
-      message: typeof data.error === 'string' ? data.error : UNREACHABLE,
-    }
+    return { ok: false, reason: data.reason === 'rate-limited' ? 'rate-limited' : 'error' }
   }
 
   return {
     ok: true,
-    scanId: data.scanId as number,
     prefill: (data.prefill as ScanPrefill | null) ?? null,
     reason: (data.reason as 'miss' | null) ?? null,
     existingFoodId: (data.existingFoodId as number | null) ?? null,
@@ -86,12 +88,9 @@ export const lookUpBarcode = async (barcode: string): Promise<ScanLookup> => {
  * and indexed on `foods`, so the answer is at most one food per barcode and the
  * limit can be the number of barcodes asked about.
  *
- * THIS IS NOT THE REQUEST THE EPIC REMOVED, and the difference matters. ADR 0001
- * dropped the daily view's `/foods?where[barcode][equals]` lookup because the
- * scan endpoint answers that question for the ONE barcode just scanned, in the
- * same round trip. The history asks a different question: which of N barcodes,
- * most of them scanned days ago, have a food TODAY. A scan response cannot carry
- * that, and reading it off the `scans` row would be a stale copy.
+ * The one lookup path (ADR 0001) does not replace this: a scan answers for the
+ * barcode just scanned, and the history asks which of N older ones have a food
+ * TODAY. A copy on the `scans` row would go stale.
  *
  * The array form of `in` rather than a comma joined string: a barcode is digits
  * today, and a value that ever contained a comma would silently become two

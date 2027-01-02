@@ -18,10 +18,10 @@ import { UNKNOWN_READING } from '@wellness/open-food-facts'
 // accepts (an artificial cheese flavour read as dairy). A member who learns the
 // check overstates will stop reading it, which costs the readings that matter.
 
-export const ALLERGEN_LABEL: Record<Allergen, string> = { gluten: 'Gluten', dairy: 'Dairy' }
+const ALLERGEN_LABEL: Record<Allergen, string> = { gluten: 'Gluten', dairy: 'Dairy' }
 
 /** The order they render in, so both surfaces list them the same way. */
-export const ALLERGENS: Allergen[] = ['gluten', 'dairy']
+const ALLERGENS: Allergen[] = ['gluten', 'dairy']
 
 /**
  * How each state is PHRASED, and the phrasing is the feature.
@@ -38,7 +38,7 @@ export const ALLERGENS: Allergen[] = ['gluten', 'dairy']
  * the spreadsheet and were never scanned, so a placeholder would be on almost
  * every row.
  */
-export const ALLERGEN_STATE: Record<
+const ALLERGEN_STATE: Record<
   AllergenStatus,
   {
     /** The full sentence, for the confirm form. */

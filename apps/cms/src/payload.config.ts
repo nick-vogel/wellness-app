@@ -1,5 +1,4 @@
 import { postgresAdapter } from '@payloadcms/db-postgres'
-import { lexicalEditor } from '@payloadcms/richtext-lexical'
 import path from 'path'
 import { buildConfig } from 'payload'
 import { fileURLToPath } from 'url'
@@ -19,6 +18,7 @@ import { WeekPrograms } from './collections/WeekPrograms'
 import { WeightReadingDeletions } from './collections/WeightReadingDeletions'
 import { WeightReadings } from './collections/WeightReadings'
 import { WorkoutDayTemplates } from './collections/WorkoutDayTemplates'
+import { calorieSuggestionEndpoints } from './endpoints/calorieSuggestion'
 import { dailyEndpoints } from './endpoints/daily'
 import { healthSyncEndpoints } from './endpoints/healthSync'
 import { scanEndpoints } from './endpoints/scan'
@@ -83,8 +83,13 @@ export default buildConfig({
     DailyHealthTotals,
   ],
   globals: [HouseholdSettings],
-  endpoints: [...dailyEndpoints, ...scanEndpoints, ...weightEndpoints, ...healthSyncEndpoints],
-  editor: lexicalEditor(),
+  endpoints: [
+    ...dailyEndpoints,
+    ...calorieSuggestionEndpoints,
+    ...scanEndpoints,
+    ...weightEndpoints,
+    ...healthSyncEndpoints,
+  ],
   secret: process.env.PAYLOAD_SECRET || '',
   typescript: {
     outputFile: path.resolve(dirname, 'payload-types.ts'),
@@ -95,12 +100,10 @@ export default buildConfig({
     },
     // Dev and tests: drizzle pushes schema directly for fast iteration.
     // Prod: schema changes go through committed SQL migration files; push
-    // off so CI's `payload migrate` is the only schema writer (become-u
-    // posture). The host guard is a second lock on the same door - see
+    // off so CI's `payload migrate` is the only schema writer. The host guard is a second lock on the same door - see
     // lib/push-guard.ts for the incident history and the unit test pinning
     // its behavior.
     push: allowDrizzlePush(process.env.NODE_ENV, process.env.DATABASE_URL),
     migrationDir: path.resolve(dirname, 'migrations'),
   }),
-  plugins: [],
 })

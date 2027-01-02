@@ -1,7 +1,15 @@
 import { expect, test, type Page } from '@playwright/test'
 
-import { PHONE, api, enrollAndLand, gotoHydrated, myUser, resetOwnWeight } from './helpers'
-import { CMS_URL, SITE_URL } from './helpers/urls'
+import {
+  PHONE,
+  api,
+  clearOwnWeightDeletions,
+  enrollAndLand,
+  gotoHydrated,
+  resetOwnWeight,
+  setOwnWeightTracker,
+} from './helpers'
+import { CMS_URL, SITE_SETTINGS, SITE_URL } from './helpers/urls'
 
 // wellness#115 in the browser: what the site shows about the Apple Health
 // connection, in an ordinary browser and inside the iPhone app. The app is
@@ -12,7 +20,7 @@ import { CMS_URL, SITE_URL } from './helpers/urls'
 // What it does not prove: the app's own half (apps/ios has its unit tests and
 // the Simulator check), and passkeys inside the app, which need a real phone.
 //
-// Order-independent (docs/specs/e2e-order-independence.md): each test provisions
+// Order-independent (docs/e2e-contract.md): each test provisions
 // by revoking its member's token first, and revokes again in teardown.
 // lastSyncedAt stays set afterwards, because no client can write it, and no
 // other spec asserts on it.
@@ -46,7 +54,7 @@ test('Apple can read the app association file signed out, as JSON with no redire
   expect(res.status()).toBe(200)
   expect(res.headers()['content-type']).toContain('application/json')
   expect(await res.json()).toEqual({
-    webcredentials: { apps: ['YOURTEAMID.com.example.wellness'] },
+    webcredentials: { apps: [SITE_SETTINGS.APPLE_APP_ID] },
   })
 })
 
@@ -118,6 +126,7 @@ test('in the iPhone app, /account opens the app Health screen, follows its syncs
       headers: { Authorization: `Bearer ${token}` },
       data: {},
     })
+    expect(synced.status()).toBe(200)
     const { syncedAt } = (await synced.json()) as { syncedAt: string }
     await appFinishesASync(sam)
     await expect(section.locator('[data-testid="sync-last-synced"] time')).toHaveAttribute(
@@ -142,14 +151,10 @@ test('a weight the app syncs shows on an open weight page without a reload', asy
   testInfo.setTimeout(120_000)
   const ctx = await browser.newContext({ viewport: PHONE })
   const alex = await enrollAndLand(ctx, 'alex@example.com')
-  const { id } = await myUser(alex)
 
   try {
     await resetOwnWeight(alex)
-    await api(alex, `/api/users/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ weightTrackerEnabled: true }),
-    })
+    await setOwnWeightTracker(alex, true)
     await actAsIosApp(alex)
     await gotoHydrated(alex, `${SITE_URL}/weight`)
     const fromHealth = alex
@@ -169,15 +174,7 @@ test('a weight the app syncs shows on an open weight page without a reload', asy
   } finally {
     await api(alex, '/api/health-sync/token', { method: 'DELETE' })
     await resetOwnWeight(alex)
-    // Deleting an Apple Health reading records the deletion, so it is this
-    // spec's to remove too.
-    const { docs } = await api<{ docs: { id: number }[] }>(
-      alex,
-      '/api/weight-reading-deletions?depth=0&limit=1000',
-    )
-    for (const doc of docs) {
-      await api(alex, `/api/weight-reading-deletions/${doc.id}`, { method: 'DELETE' })
-    }
+    await clearOwnWeightDeletions(alex)
     await ctx.close()
   }
 })

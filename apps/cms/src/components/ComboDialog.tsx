@@ -6,7 +6,9 @@ import React, { useState } from 'react'
 import type { Food } from '@/payload-types'
 import { netCarbs, roundForDisplay } from '@/lib/macros'
 import { templateTotals } from '@/lib/templateTotals'
+import { writeDoc } from './adminFetch'
 import { FoodPicker, type FoodOption, type PickedFood } from './FoodPicker'
+import { inputStyle } from './inputStyle'
 import { QtyInput } from './QtyInput'
 import { usePerUnitMacros } from './useMealMacros'
 
@@ -19,25 +21,18 @@ import { usePerUnitMacros } from './useMealMacros'
 // of nesting), and an optional replace checkbox collapses the source rows into one
 // combo row.
 //
-// The empty-component guard is the load-bearing rule: Foods.ts does NOT reject an
-// empty components array, and a combo of nothing resolves to zero macros, so a
-// selection that is entirely combos (all excluded) would otherwise POST a silent
-// all-zero combo. Create is disabled while the component list is empty.
-
-const inputStyle: React.CSSProperties = {
-  width: '100%',
-  padding: '0.5rem',
-  border: '1px solid var(--theme-elevation-150)',
-  borderRadius: '3px',
-  background: 'var(--theme-input-bg, var(--theme-elevation-0))',
-  color: 'var(--theme-elevation-800)',
-}
+// Two guards hold Create back, because Foods.ts accepts both cases and each one
+// makes a combo that under-counts everywhere it is used: an empty component list
+// (a selection that is entirely combos, all excluded), and a component with no
+// amount (a grid row whose quantity was never filled in).
 
 export type SeedComponent = { foodId: string; qty?: number }
 
 type Component = { key: string; foodId: string; qty?: number }
 
 export const ComboDialog: React.FC<{
+  // Two cards can each have a dialog open, so its ids carry its card's suffix.
+  scopedId: (base: string) => string
   seedComponents: SeedComponent[]
   excludedComboCount: number
   // The count of selected rows the "replace" option would collapse (the plain
@@ -51,6 +46,7 @@ export const ComboDialog: React.FC<{
   onCancel: () => void
   onCreated: (food: PickedFood, replace: boolean) => void
 }> = ({
+  scopedId,
   seedComponents,
   excludedComboCount,
   replaceableCount,
@@ -77,6 +73,7 @@ export const ComboDialog: React.FC<{
   )
 
   const isEmpty = components.length === 0
+  const missingAmount = components.some((c) => c.qty === undefined)
 
   const setQty = (key: string, qty: number | undefined) =>
     setComponents((prev) => prev.map((c) => (c.key === key ? { ...c, qty } : c)))
@@ -91,28 +88,21 @@ export const ComboDialog: React.FC<{
     setBusy(true)
     setError(null)
     try {
-      const res = await fetch('/api/foods', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const doc = await writeDoc<Pick<Food, 'id' | 'name' | 'gramsPerServing'>>(
+        'POST',
+        '/api/foods',
+        {
           name,
           isCombo: true,
-          components: components.map((c) => ({ food: Number(c.foodId), qty: c.qty ?? 0 })),
-        }),
-      })
-      const body = (await res.json()) as {
-        doc?: Pick<Food, 'id' | 'name' | 'gramsPerServing'>
-        errors?: { message?: string }[]
-      }
-      if (!res.ok || !body.doc) {
-        throw new Error(body.errors?.[0]?.message ?? 'Could not create the combo.')
-      }
+          components: components.map((c) => ({ food: Number(c.foodId), qty: c.qty })),
+        },
+        'Could not create the combo.',
+      )
       onCreated(
         {
-          id: String(body.doc.id),
-          name: body.doc.name,
-          gramsPerServing: body.doc.gramsPerServing ?? null,
+          id: String(doc.id),
+          name: doc.name,
+          gramsPerServing: doc.gramsPerServing ?? null,
           isCombo: true,
         },
         replace,
@@ -182,7 +172,7 @@ export const ComboDialog: React.FC<{
                     buttonStyle="error"
                     size="small"
                     icon={['x']}
-                    id={`combo-remove-${c.foodId}`}
+                    id={scopedId(`combo-remove-${c.foodId}`)}
                     onClick={() => removeComponent(c.key)}
                   >
                     Remove
@@ -203,8 +193,17 @@ export const ComboDialog: React.FC<{
         </div>
       ) : null}
 
+      {missingAmount ? (
+        <div
+          data-testid="combo-amount-note"
+          style={{ fontSize: '0.85rem', color: 'var(--theme-error-500)', margin: '0.5rem 0' }}
+        >
+          Give every component an amount before you create the combo.
+        </div>
+      ) : null}
+
       <div style={{ marginTop: '0.5rem', maxWidth: '20rem' }}>
-        <FoodPicker options={plainFoodOptions} onPick={addComponent} testId="combo-add-component" />
+        <FoodPicker options={plainFoodOptions} onPick={(foodId) => foodId && addComponent(foodId)} testId="combo-add-component" />
       </div>
 
       <div style={{ marginTop: '0.75rem', fontSize: '0.9rem' }} data-testid="combo-total">
@@ -232,7 +231,7 @@ export const ComboDialog: React.FC<{
       {replaceableCount > 0 ? (
         <div style={{ margin: '0.75rem 0' }}>
           <CheckboxInput
-            id="combo-replace"
+            id={scopedId('combo-replace')}
             label={`Replace the ${replaceableCount} selected ${replaceableCount === 1 ? 'row' : 'rows'} with this combo`}
             checked={replace}
             onToggle={(e) => setReplace(e.target.checked)}
@@ -242,10 +241,10 @@ export const ComboDialog: React.FC<{
 
       <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem' }}>
         <Button
-          id="combo-create"
+          id={scopedId('combo-create')}
           buttonStyle="primary"
           size="small"
-          disabled={busy || isEmpty}
+          disabled={busy || isEmpty || missingAmount}
           onClick={() => void submit()}
         >
           {busy ? 'Creating...' : 'Create combo'}

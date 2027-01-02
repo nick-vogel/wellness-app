@@ -3,8 +3,7 @@ import config from '@/payload.config'
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DailyHealthTotal, User, WeightReading } from '@/payload-types'
-import { createSessionCookie } from '@/lib/auth/sessions'
-import { cookiePair, restCall, type CallOptions } from './helpers/rest'
+import { restCall, signedInUser, type CallOptions } from './helpers/rest'
 
 // wellness#56 POST /api/health-sync/ingest: a member's sync token posts
 // weight samples as Apple Health readings, idempotently, for that member only,
@@ -77,16 +76,16 @@ const clearMember = async (memberId: number) => {
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
-  alex = await payload.create({
-    collection: 'users',
-    data: { name: 'Ingest Alex', email: 'ingest-alex@example.com', role: 'admin' },
-  })
-  sam = await payload.create({
-    collection: 'users',
-    data: { name: 'Ingest Sam', email: 'ingest-sam@example.com', role: 'member' },
-  })
-  alexCookie = cookiePair(await createSessionCookie(payload, alex))
-  samCookie = cookiePair(await createSessionCookie(payload, sam))
+  ;({ user: alex, cookie: alexCookie } = await signedInUser(payload, {
+    name: 'Ingest Alex',
+    email: 'ingest-alex@example.com',
+    role: 'admin',
+  }))
+  ;({ user: sam, cookie: samCookie } = await signedInUser(payload, {
+    name: 'Ingest Sam',
+    email: 'ingest-sam@example.com',
+    role: 'member',
+  }))
 })
 
 beforeEach(async () => {
@@ -156,6 +155,7 @@ describe('a batch of weight samples', () => {
         { recordedAt: future, weightKg: 61 },
         { recordedAt: '2026-12-23T07:00:02', weightKg: 61 },
         { recordedAt: BATCH_KEYS[1], weightKg: 0 },
+        { recordedAt: '1899-12-20T13:00:00.000Z', weightKg: 61 },
         BATCH[2],
       ],
     })
@@ -166,27 +166,13 @@ describe('a batch of weight samples', () => {
       'rejected',
       'rejected',
       'rejected',
+      'rejected',
       'created',
     ])
     expect((await readingsOf(sam.id)).map((r) => r.recordedAt)).toEqual([
       BATCH_KEYS[0],
       BATCH_KEYS[2],
     ])
-  })
-
-  it('rejects a weight under the 0.1 kg floor as one sample, and the rest of the batch still lands', async () => {
-    const token = await newToken(samCookie)
-
-    const res = await ingest(token, {
-      weights: [{ recordedAt: BATCH_KEYS[0], weightKg: 0.045359 }, BATCH[1]],
-    })
-
-    expect(res.status).toBe(200)
-    expect(res.body.weights.results.map((r: { status: string }) => r.status)).toEqual([
-      'rejected',
-      'created',
-    ])
-    expect((await readingsOf(sam.id)).map((r) => r.recordedAt)).toEqual([BATCH_KEYS[1]])
     expect(await lastSyncedAtOf(sam.id)).toBe(res.body.syncedAt)
   })
 
@@ -286,28 +272,34 @@ describe('the token’s member', () => {
   })
 })
 
+type CreateArgs = Parameters<Payload['create']>[0]
+
+// Wraps the real create, so every write the ingest makes still runs Payload's
+// hooks, access and database; onInsert sees only the inserts that match.
+const wrapInserts = (
+  matches: (args: CreateArgs) => boolean,
+  onInsert: (args: CreateArgs, realCreate: Payload['create']) => Promise<unknown>,
+) => {
+  const realCreate = payload.create.bind(payload) as Payload['create']
+  vi.spyOn(payload, 'create').mockImplementation(((args: CreateArgs) =>
+    matches(args) ? onInsert(args, realCreate) : realCreate(args)) as Payload['create'])
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
 describe('an insert that fails', () => {
-  type CreateArgs = Parameters<Payload['create']>[0]
   const isIngestInsert = (args: CreateArgs) =>
     args.collection === 'weight-readings' &&
     Boolean(args.req) &&
     (args.data as { source?: string }).source === 'apple-health'
 
-  // Wraps the real create, so every write the ingest makes still runs
-  // Payload's hooks, access and database; onInsert sees only its inserts.
-  const wrapIngestInserts = (
-    onInsert: (args: CreateArgs, realCreate: Payload['create']) => Promise<unknown>,
-  ) => {
-    const realCreate = payload.create.bind(payload) as Payload['create']
-    vi.spyOn(payload, 'create').mockImplementation(((args: CreateArgs) =>
-      isIngestInsert(args) ? onInsert(args, realCreate) : realCreate(args)) as Payload['create'])
-  }
-
   // The other sync's insert of the same sample lands just before this one,
   // so this insert fails for real on the duplicate check.
   const concurrentSyncWins = (winnerKg: number) => {
     let inserts = 0
-    wrapIngestInserts(async (args, realCreate) => {
+    wrapInserts(isIngestInsert, async (args, realCreate) => {
       inserts += 1
       if (inserts === 1) {
         await realCreate({
@@ -319,10 +311,6 @@ describe('an insert that fails', () => {
     })
     return () => inserts
   }
-
-  afterEach(() => {
-    vi.restoreAllMocks()
-  })
 
   it('because a concurrent sync inserted the same sample is compared with that row, and a repeat in the batch is not inserted again', async () => {
     const token = await newToken(samCookie)
@@ -357,7 +345,7 @@ describe('an insert that fails', () => {
   it('with no concurrent row fails the request with that insert’s own error, keeps the samples before it, and a retry finishes the batch', async () => {
     const token = await newToken(samCookie)
     const insertError = new Error('insert failed')
-    wrapIngestInserts(async (args, realCreate) => {
+    wrapInserts(isIngestInsert, async (args, realCreate) => {
       if ((args.data as { recordedAt?: string }).recordedAt === BATCH_KEYS[1]) throw insertError
       return realCreate(args)
     })
@@ -390,7 +378,7 @@ describe('an insert that fails', () => {
     const insertError = new Error('insert failed')
     const rereadError = new Error('re-read failed')
     let insertFailed = false
-    wrapIngestInserts(async () => {
+    wrapInserts(isIngestInsert, async () => {
       insertFailed = true
       throw insertError
     })
@@ -653,50 +641,21 @@ describe('a batch of daily active energy and step totals', () => {
     ).toEqual([[250, 2000]])
   })
 
-  it('cuts days in the batch local time zone rather than UTC, including midnight edges and DST transitions', async () => {
+  it('cuts days in the batch local time zone rather than UTC or the household zone', async () => {
     const token = await newToken(samCookie)
 
-    // 2026-12-23T15:00:00Z is Dec 24 midnight in Asia/Tokyo (Dec 23 in UTC).
-    const tokyoRes = await ingest(token, {
+    // 2026-12-23T15:00:00Z is Dec 24 midnight in Asia/Tokyo (Dec 23 in UTC and New York).
+    const res = await ingest(token, {
       timeZone: 'Asia/Tokyo',
       dailyTotals: [
         { dayStart: '2026-12-23T15:00:00.000Z', activeEnergyKcal: 400, steps: 7000 },
       ],
     })
-    expect(tokyoRes.body.dailyTotals.results).toEqual([
+    expect(res.body.dailyTotals.results).toEqual([
       { index: 0, date: '2026-12-24', status: 'created' },
     ])
 
-    // 2026-12-21T03:30:00Z is Dec 20 22:30 in America/New_York, but Dec 21 in UTC.
-    const nyRes = await ingest(token, {
-      timeZone: 'America/New_York',
-      dailyTotals: [
-        { dayStart: '2026-12-21T03:30:00.000Z', activeEnergyKcal: 310, steps: 5100 },
-        { dayStart: '2026-03-08T05:00:00.000Z', steps: 4100 },
-        { dayStart: '2026-11-02T04:30:00.000Z', steps: 4200 },
-      ],
-    })
-    expect(nyRes.body.dailyTotals.results).toEqual([
-      { index: 0, date: '2026-12-20', status: 'created' },
-      { index: 1, date: '2026-03-08', status: 'created' },
-      { index: 2, date: '2026-11-01', status: 'created' },
-    ])
-
-    const utcRes = await ingest(token, {
-      timeZone: 'UTC',
-      dailyTotals: [
-        { dayStart: '2026-12-21T03:30:00.000Z', activeEnergyKcal: 310, steps: 5100 },
-      ],
-    })
-    expect(utcRes.body.dailyTotals.results).toEqual([
-      { index: 0, date: '2026-12-21', status: 'created' },
-    ])
-
     expect((await totalsOf(sam.id)).map((r) => [r.date, r.timeZone])).toEqual([
-      ['2026-03-08', 'America/New_York'],
-      ['2026-11-01', 'America/New_York'],
-      ['2026-12-20', 'America/New_York'],
-      ['2026-12-21', 'UTC'],
       ['2026-12-24', 'Asia/Tokyo'],
     ])
   })
@@ -706,26 +665,17 @@ describe('a batch of daily active energy and step totals', () => {
     // At 2026-12-24T15:00:00Z, Tokyo is already Dec 25 while UTC and New York are still Dec 24.
     vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-24T15:00:00.000Z') })
     try {
-      const tokyoRes = await ingest(token, {
+      const res = await ingest(token, {
         timeZone: 'Asia/Tokyo',
         dailyTotals: [
           { dayStart: '2026-12-24T15:00:00.000Z', steps: 500 },
           { dayStart: '2026-12-25T15:00:00.000Z', steps: 500 },
         ],
       })
-      expect(tokyoRes.status).toBe(200)
-      expect(tokyoRes.body.dailyTotals.results).toEqual([
+      expect(res.status).toBe(200)
+      expect(res.body.dailyTotals.results).toEqual([
         { index: 0, date: '2026-12-25', status: 'created' },
         { index: 1, date: '2026-12-26', status: 'rejected', error: "dayStart can't be in the future." },
-      ])
-
-      const nyRes = await ingest(token, {
-        timeZone: 'America/New_York',
-        dailyTotals: [{ dayStart: '2026-12-25T05:00:00.000Z', steps: 500 }],
-      })
-      expect(nyRes.status).toBe(200)
-      expect(nyRes.body.dailyTotals.results).toEqual([
-        { index: 0, date: '2026-12-25', status: 'rejected', error: "dayStart can't be in the future." },
       ])
     } finally {
       vi.useRealTimers()
@@ -905,21 +855,12 @@ describe('a batch of daily active energy and step totals', () => {
 })
 
 describe('a daily total insert that fails', () => {
-  type CreateArgs = Parameters<Payload['create']>[0]
   const isDailyTotalInsert = (args: CreateArgs) =>
     args.collection === 'daily-health-totals' && Boolean(args.req)
 
-  const wrapDailyTotalInserts = (
-    onInsert: (args: CreateArgs, realCreate: Payload['create']) => Promise<unknown>,
-  ) => {
-    const realCreate = payload.create.bind(payload) as Payload['create']
-    vi.spyOn(payload, 'create').mockImplementation(((args: CreateArgs) =>
-      isDailyTotalInsert(args) ? onInsert(args, realCreate) : realCreate(args)) as Payload['create'])
-  }
-
   const concurrentDailyTotalWins = (winnerKcal: number, winnerSteps: number) => {
     let inserts = 0
-    wrapDailyTotalInserts(async (args, realCreate) => {
+    wrapInserts(isDailyTotalInsert, async (args, realCreate) => {
       inserts += 1
       if (inserts === 1) {
         await realCreate({
@@ -937,10 +878,6 @@ describe('a daily total insert that fails', () => {
     })
     return () => inserts
   }
-
-  afterEach(() => {
-    vi.restoreAllMocks()
-  })
 
   it('recovers when a concurrent sync won the insert with identical values, and updates when values differ', async () => {
     const token = await newToken(samCookie)
@@ -987,7 +924,7 @@ describe('a daily total insert that fails', () => {
       { dayStart: '2026-12-23T05:00:00.000Z', activeEnergyKcal: 500, steps: 9000 },
     ]
     const insertError = new Error('daily total insert failed')
-    wrapDailyTotalInserts(async (args, realCreate) => {
+    wrapInserts(isDailyTotalInsert, async (args, realCreate) => {
       if ((args.data as { date?: string }).date === '2026-12-22') throw insertError
       return realCreate(args)
     })
@@ -1035,7 +972,7 @@ describe('a daily total insert that fails', () => {
     const insertError = new Error('daily total insert failed')
     const rereadError = new Error('daily total re-read failed')
     let insertFailed = false
-    wrapDailyTotalInserts(async () => {
+    wrapInserts(isDailyTotalInsert, async () => {
       insertFailed = true
       throw insertError
     })

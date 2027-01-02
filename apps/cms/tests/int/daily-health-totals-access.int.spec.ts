@@ -3,8 +3,7 @@ import config from '@/payload.config'
 
 import { beforeAll, describe, expect, it } from 'vitest'
 import type { DailyHealthTotal, User } from '@/payload-types'
-import { createSessionCookie } from '@/lib/auth/sessions'
-import { cookiePair, graphqlCall, restCall } from './helpers/rest'
+import { graphqlCall, restCall, signedInUser } from './helpers/rest'
 
 // wellness#57 privacy and immutability boundary: daily health totals are
 // strictly owner-only everywhere (role === 'admin' and /admin included),
@@ -26,34 +25,32 @@ const seedDailyTotal = (
   date: string,
   activeEnergyKcal: number,
   steps: number,
-  timeZone = 'America/New_York',
 ) =>
   payload.create({
     collection: 'daily-health-totals',
-    data: { member: member.id, date, activeEnergyKcal, steps, timeZone },
+    data: { member: member.id, date, activeEnergyKcal, steps, timeZone: 'America/New_York' },
     user: member,
     overrideAccess: false,
     context: { dailyTotalsIngest: true },
     depth: 0,
   })
 
-const stored = async (id: number) =>
-  (await payload.findByID({ collection: 'daily-health-totals', id, depth: 0 })) as DailyHealthTotal
+const stored = (id: number) =>
+  payload.findByID({ collection: 'daily-health-totals', id, depth: 0 })
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
 
-  adminAlex = await payload.create({
-    collection: 'users',
-    data: { name: 'Totals Admin Alex', email: 'totals-admin-alex@example.com', role: 'admin' },
-  })
-  sam = await payload.create({
-    collection: 'users',
-    data: { name: 'Totals Member Sam', email: 'totals-member-sam@example.com', role: 'member' },
-  })
-
-  alexCookie = cookiePair(await createSessionCookie(payload, adminAlex))
-  samCookie = cookiePair(await createSessionCookie(payload, sam))
+  ;({ user: adminAlex, cookie: alexCookie } = await signedInUser(payload, {
+    name: 'Totals Admin Alex',
+    email: 'totals-admin-alex@example.com',
+    role: 'admin',
+  }))
+  ;({ user: sam, cookie: samCookie } = await signedInUser(payload, {
+    name: 'Totals Member Sam',
+    email: 'totals-member-sam@example.com',
+    role: 'member',
+  }))
 
   samRow = await seedDailyTotal(sam, '2026-12-20', 412.5, 9123)
   alexRow = await seedDailyTotal(adminAlex, '2026-12-20', 615.25, 11200)
@@ -279,6 +276,23 @@ describe('daily-health-totals create and update are server-only', () => {
       depth: 0,
     })
     expect(updated.member).toBe(adminAlex.id)
+  })
+})
+
+describe('daily-health-totals figures', () => {
+  it.each([
+    ['a fraction of a step', 'steps', 5000.5, 'Must be a whole number.'],
+    ['steps below zero', 'steps', -1, expect.stringMatching(/less than/)],
+    ['steps above the daily maximum', 'steps', 500_001, expect.stringMatching(/greater than/)],
+    ['energy below zero', 'activeEnergyKcal', -1, expect.stringMatching(/less than/)],
+    ['energy above the daily maximum', 'activeEnergyKcal', 50_001, expect.stringMatching(/greater than/)],
+    ['energy that is not a number', 'activeEnergyKcal', NaN, 'Must be a number.'],
+    ['energy sent as true', 'activeEnergyKcal', true, 'Must be a number.'],
+  ])('refuses %s', async (_label, field, value, message) => {
+    const figures = { activeEnergyKcal: 300, steps: 5000, [field]: value as number }
+    await expect(
+      seedDailyTotal(sam, '2026-12-19', figures.activeEnergyKcal, figures.steps),
+    ).rejects.toMatchObject({ status: 400, data: { errors: [{ path: field, message }] } })
   })
 })
 

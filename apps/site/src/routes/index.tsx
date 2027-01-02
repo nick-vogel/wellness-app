@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 
-import {
-  AmountField,
-  amountFromQty,
-  convertUnit,
-  type AmountValue,
-} from '@/components/AmountField'
+import { AmountField } from '@/components/AmountField'
 import { evaluateCalorieTarget } from '@wellness/calorie-band'
 import { describeAmount, supportsRealUnits, toQty, type Unit } from '@wellness/units'
 import { formatPerServing } from '@wellness/row-label'
@@ -19,6 +14,7 @@ import {
 import { AllergenChips, type FoodAllergens } from '@/components/allergens'
 import { CalorieLog, DoneForToday } from '@/components/CalorieLog'
 import { ErrorLine } from '@/components/ErrorLine'
+import { NavButton } from '@/components/NavButton'
 import { NewComboForm } from '@/components/NewComboForm'
 import { NewFoodForm } from '@/components/NewFoodForm'
 import { QuickEntryDialog, QuickEntryForm, QuickRecents } from '@/components/QuickEntry'
@@ -30,17 +26,21 @@ import {
   type MacroFigures,
   type TotalsMode,
 } from '@/components/TotalsBar'
-import { api } from '@/lib/api'
+import { amountFromQty, convertUnit, type AmountValue } from '@/lib/amount'
+import { api, expectOk, expectPayloadOk } from '@/lib/api'
+import { askEarly, DAY_PATH, dayWorkoutsPath, takeEarly } from '@/lib/earlyDay'
 import { formatQty } from '@/lib/format'
 import { onHealthSynced } from '@/lib/iosApp'
-import { formatDuration } from '@/lib/workouts'
+import { lookUpBarcode, type FoodOption, type ScanLookup } from '@/lib/scan'
+import { sessionDetail, sessionTitle, type SessionSummary } from '@/lib/workouts'
 
 // The daily view: sequential flow (dinner -> gate question -> the member's
 // day), all answers PER MEMBER (per-member-days spec) - the other member's
 // dinner shows as a named suggestion, never an answer; the gate question is
 // always the member's own. Per-person check-offs, live totals with deltas.
 // Client-side fetching per plan Decision 9: initial data and every mutation
-// go through PUBLIC_API_BASE with credentials, behind a loading skeleton;
+// go through `api()`, behind a loading skeleton, except the first load of the
+// day and its workouts, which the head script asks for (lib/earlyDay.ts);
 // the state refetch after an answer change is what regenerates this
 // member's day (pull-based). A member in calories-only mode (wellness#50)
 // skips the questions and gets a flat log instead; the mode is read from
@@ -93,9 +93,7 @@ type DailyState = {
   suggestion: { memberName: string; dinner: { id: number; name: string } } | null
   noTemplate: { dinner: string; gateAnswer: 'yes' | 'no' | null } | null
   rows: StateRow[]
-  // A superset: the flat keys are the PLANNED day (v1's meaning, unchanged),
-  // with the two bases as siblings.
-  totals: MacroFigures & { consumed: MacroFigures; planned: MacroFigures }
+  totals: { consumed: MacroFigures; planned: MacroFigures }
   // How many food rows and quick entries each basis covers: protein, net carbs
   // and fat leave the quick entries out.
   macroCoverage: MacroCoverage
@@ -111,19 +109,14 @@ type DailyState = {
   // Null when the server has no figure, or a protein target is already shown.
   // Absent while a deploy has this page live before the cms that sends it.
   proteinGuideGrams?: number | null
+  // Synced step count for `date` from daily-health-totals (wellness#123).
+  // Absent while a deploy has this page live before the cms that sends it.
+  steps?: number | null
 }
 
 const TOTALS_MODE_KEY = 'wellness.totalsMode'
 
 type DinnerOption = { id: number; name: string }
-type FoodOption = {
-  id: number
-  name: string
-  isCombo?: boolean
-  gramsPerServing?: number | null
-  /** Recorded from Open Food Facts at scan time; derived for a combo. */
-  allergens?: FoodAllergens
-}
 
 // A /daily/per-unit entry: one unit's macros plus the food's name. Cached at
 // module scope for the page's lifetime - macro edits are rare, and a stale
@@ -142,6 +135,9 @@ const perUnitCache = new Map<string, PerUnitEntry>()
 // Mirrors MEAL_SLOT_OPTIONS on the cms side (the check-offs enum).
 const MEAL_SLOTS = ['1', '2', '3', '4', '5', '6']
 
+/** Covers the gap in a double tap. A chosen value, not a measured one. */
+const DOUBLE_TAP_MS = 400
+
 const postAnswers = (body: Record<string, unknown>) =>
   api('/daily/answers', {
     method: 'POST',
@@ -149,7 +145,73 @@ const postAnswers = (body: Record<string, unknown>) =>
     body: JSON.stringify(body),
   })
 
+const getJson = async <T,>(path: string, failed: string, asked = api(path)): Promise<T> => {
+  const data = await asked
+    .then((res) => (res.ok ? (res.json() as Promise<T>) : null))
+    .catch(() => null)
+  if (!data) throw new Error(failed)
+  return data
+}
+
+const fetchDay = () => getJson<DailyState>(DAY_PATH, 'could not load your day', takeEarly('day'))
+
+const fetchDinners = async () => {
+  const path = '/dinners?limit=100&depth=0&sort=name'
+  return (await getJson<{ docs: DinnerOption[] }>(path, 'could not load dinners')).docs
+}
+
+const fetchFoods = async () => {
+  const path = '/foods?limit=300&depth=0&sort=name'
+  return (await getJson<{ docs: FoodOption[] }>(path, 'could not load foods')).docs
+}
+
+/**
+ * One thing the page loads, with the error to show for it. Loads overlap and can
+ * answer out of order, so only the latest one asked for decides the data and the
+ * error: an older day would un-check a row the server has checked, and an older
+ * food list would drop a food that was just created. Until something has loaded,
+ * any answer is shown, since it has nothing newer to replace.
+ *
+ * `load` is for an answer the member waits on. `refresh` fails quietly, unless
+ * nothing has loaded yet or it overtook a `load`: then no other request is left to
+ * report the failure. Both give the data, or null when their own request failed.
+ */
+function useLoad<T>(fetchData: () => Promise<T>, show: (data: T) => void) {
+  const [error, setError] = useState<string | null>(null)
+  const asked = useRef(0)
+  const waiting = useRef(true)
+  const loaded = useRef(false)
+  const refresh = useCallback(async (): Promise<T | null> => {
+    const seq = ++asked.current
+    try {
+      const data = await fetchData()
+      const latest = seq === asked.current
+      if (latest || !loaded.current) {
+        loaded.current = true
+        show(data)
+      }
+      if (latest) {
+        waiting.current = false
+        setError(null)
+      }
+      return data
+    } catch (e) {
+      if (seq === asked.current && waiting.current) setError((e as Error).message)
+      return null
+    }
+  }, [fetchData, show])
+  const load = useCallback(() => {
+    waiting.current = true
+    return refresh()
+  }, [refresh])
+  return { error, load, refresh }
+}
+
 export const Route = createFileRoute('/')({
+  head: ({ match }) => {
+    const { me } = match.context
+    return me ? { scripts: [{ children: askEarly(me.id) }] } : {}
+  },
   component: DailyView,
 })
 
@@ -158,6 +220,25 @@ function DailyView() {
   const [state, setState] = useState<DailyState | null>(null)
   const [dinners, setDinners] = useState<DinnerOption[]>([])
   const [error, setError] = useState<string | null>(null)
+  // Check-offs still being saved, by row. A reload may have read the day before
+  // the save landed, so these rows keep what the member tapped.
+  const savingChecks = useRef(new Map<number, { checked: boolean }>())
+  const showDay = useCallback((next: DailyState) => {
+    setState({
+      ...next,
+      rows: next.rows.map((row) =>
+        row.kind === 'food' ? { ...row, ...savingChecks.current.get(row.id) } : row,
+      ),
+    })
+  }, [])
+  const { error: dayError, load: loadDay, refresh: refreshDay } = useLoad(fetchDay, showDay)
+  const {
+    error: dinnersError,
+    load: loadDinners,
+    refresh: refreshDinners,
+  } = useLoad(fetchDinners, setDinners)
+  const [foods, setFoods] = useState<FoodOption[] | null>(null)
+  const { error: foodsError, load: loadFoods, refresh: refreshFoods } = useLoad(fetchFoods, setFoods)
   const [busy, setBusy] = useState(false)
   const [changingDinner, setChangingDinner] = useState(false)
   const [changingGate, setChangingGate] = useState(false)
@@ -178,52 +259,61 @@ function DailyView() {
     })
   }, [])
 
-  // Every mutation refetches, and check-off does now too, so several /daily/state
-  // reads can be in flight at once. They are a slow multi-query handler and can
-  // resolve out of order, so an older snapshot must never overwrite a newer one:
-  // it would un-check a row the server has checked and leave it that way until
-  // the next mutation. Only the latest issued request may set state.
-  const refetchSeq = useRef(0)
-  const refetch = useCallback(async () => {
-    const seq = ++refetchSeq.current
-    const res = await api('/daily/state')
-    if (!res.ok) throw new Error('could not load your day')
-    const next = (await res.json()) as DailyState
-    if (seq !== refetchSeq.current) return
-    setState(next)
-  }, [])
-
-  const refetchDinners = useCallback(async () => {
-    const res = await api('/dinners?limit=100&depth=0&sort=name')
-    if (!res.ok) throw new Error('could not load dinners')
-    const data = (await res.json()) as { docs: DinnerOption[] }
-    setDinners(data.docs)
-  }, [])
+  // THIS member's newest workouts, asked for beside the day so that its box comes
+  // with the checklist, not after it. A failure shows no box, and never holds up
+  // the day.
+  const [workouts, setWorkouts] = useState<SessionSummary[]>([])
+  const memberId = me?.id
+  const fetchWorkouts = useCallback(async () => {
+    const path = dayWorkoutsPath(memberId!)
+    const failed = 'could not load your workouts'
+    return (await getJson<{ docs: SessionSummary[] }>(path, failed, takeEarly('workouts'))).docs
+  }, [memberId])
+  const { load: loadWorkouts } = useLoad(fetchWorkouts, setWorkouts)
+  const askedBesideDay = useRef(false)
 
   useEffect(() => {
-    Promise.all([refetch(), refetchDinners()]).catch((e: Error) => setError(e.message))
-  }, [refetch, refetchDinners])
+    askedBesideDay.current = true
+    void loadWorkouts()
+    void loadDay()
+    void loadDinners()
+  }, [loadDay, loadDinners, loadWorkouts])
+
+  const date = state?.date
+  useEffect(() => {
+    // A page left open over midnight asks again when the day turns.
+    if (!date) return
+    if (askedBesideDay.current) askedBesideDay.current = false
+    else void loadWorkouts()
+  }, [date, loadWorkouts])
+
+  const askAgainForDay = useCallback(() => {
+    // The first day may have failed or still be out, maybe for hours. The one that
+    // comes now needs workouts as new as it is.
+    askedBesideDay.current = false
+    void refreshDay()
+  }, [refreshDay])
 
   useEffect(() => {
     // A phone that slept on this page overnight refetches when it wakes, so
     // the view rolls to the new day (and picks up the other member's
-    // answers) without a manual reload.
+    // answers) without a manual reload. Dinners that failed to load are asked
+    // for again, or the dinner question would have nothing to pick.
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void refetch().catch(() => {})
+      if (document.visibilityState !== 'visible') return
+      askAgainForDay()
+      if (dinnersError) void refreshDinners()
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
-  }, [refetch])
+  }, [askAgainForDay, refreshDinners, dinnersError])
 
-  useEffect(() => {
-    if (!me?.weightTrackerEnabled) return
-    return onHealthSynced(() => void refetch().catch(() => {}))
-  }, [me?.weightTrackerEnabled, refetch])
+  useEffect(() => onHealthSynced(askAgainForDay), [askAgainForDay])
 
   const openDinnerPicker = () => {
     setChangingDinner(true)
     // A dinner added in the admin since page load should be pickable.
-    void refetchDinners().catch(() => {})
+    void refreshDinners()
   }
 
   const submitAnswers = async (body: Record<string, unknown>) => {
@@ -232,65 +322,16 @@ function DailyView() {
     try {
       const res = await postAnswers(body)
       if (!res.ok) throw new Error('could not save the answer')
-      await refetch()
+      await loadDay()
       setChangingDinner(false)
       setChangingGate(false)
     } catch (e) {
       setError((e as Error).message)
-      await refetch().catch(() => {})
+      await refreshDay()
     } finally {
       setBusy(false)
     }
   }
-
-  // Today's logged workout(s) for THIS member; shown only when one exists.
-  const [workoutLogs, setWorkoutLogs] = useState<WorkoutLogSummary[]>([])
-  useEffect(() => {
-    if (!state?.date || !me) return
-    const params = new URLSearchParams({ limit: '10', depth: '1', sort: 'createdAt' })
-    params.set('where[member][equals]', String(me.id))
-    params.set('where[date][equals]', state.date)
-    void api(`/session-logs?${params}`)
-      .then(async (res) => {
-        if (!res.ok) return
-        const data = (await res.json()) as {
-          docs: {
-            id: number
-            program?: number | { name?: string } | null
-            programDay?: number | { name?: string } | null
-            entries?: {
-              exercise?: number | { name?: string }
-              distance?: number | null
-              durationSeconds?: number | null
-            }[]
-          }[]
-        }
-        setWorkoutLogs(
-          data.docs.map((doc) => {
-            const first = doc.entries?.[0]
-            const cardioParts = [
-              first?.distance != null ? `${first.distance} mi` : null,
-              first?.durationSeconds != null ? formatDuration(first.durationSeconds) : null,
-            ].filter(Boolean)
-            const dayName =
-              (doc.programDay != null &&
-                typeof doc.programDay === 'object' &&
-                doc.programDay.name) ||
-              (typeof first?.exercise === 'object' && first.exercise.name) ||
-              'Workout'
-            return {
-              id: doc.id,
-              dayName,
-              programName:
-                (doc.program != null && typeof doc.program === 'object' && doc.program.name) ||
-                (cardioParts.length > 0 ? cardioParts.join(', ') : ''),
-              exercises: doc.entries?.length ?? 0,
-            }
-          }),
-        )
-      })
-      .catch(() => {})
-  }, [state?.date, me])
 
   // Reset my day: two-tap confirm, then the endpoint deletes this member's
   // rows + stamp and the refetch regenerates a fresh unchecked day.
@@ -306,7 +347,7 @@ function DailyView() {
     try {
       const res = await api('/daily/reset', { method: 'POST' })
       if (!res.ok) throw new Error('could not reset your day')
-      await refetch()
+      await loadDay()
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -327,78 +368,82 @@ function DailyView() {
   // scan just created, or the existing food a barcode matched. Cleared when the
   // picker closes so a later manual "Add an item" starts at the list.
   const [addFocus, setAddFocus] = useState<FoodOption | null>(null)
-  // A failed write from the Add or quick entry dialog is shown inside that
+  // A failed write from the Add, Swap or quick entry dialog is shown inside that
   // dialog, which stays open with what was typed: the page's own error line
   // sits behind the dialog, out of sight (wellness#52). A retry or a close
   // clears it.
   const [dialogError, setDialogError] = useState<string | null>(null)
+  // A failed load is kept apart from a failed action: a load that works later
+  // clears its own error, and must not hide why a save was refused. An open
+  // picker shows the food list's error itself, in sight.
+  const pageError =
+    error ?? dayError ?? dinnersError ?? (adding || swapRow ? null : foodsError)
+  // Counts the dialogs left, so a write still going when its dialog closed fails
+  // on the page, and not in a later dialog or nowhere, and closes no later one.
+  const dialogsLeft = useRef(0)
+  const leaveDialog = () => {
+    dialogsLeft.current++
+    setDialogError(null)
+  }
   const closeAdd = () => {
     setAdding(false)
     setAddFocus(null)
-    setDialogError(null)
+    leaveDialog()
   }
   const closeQuick = () => {
     setQuickRow(null)
-    setDialogError(null)
+    leaveDialog()
   }
-  const [foods, setFoods] = useState<{ id: number; name: string; isCombo?: boolean }[]>([])
-
-  // Always refetch, cache or no cache. A food that was just CREATED (a scan) has
-  // to be pickable immediately (AC 21), and loadFoods below deliberately will not
-  // refetch when it already holds a list. Returns the fresh list so a caller can
-  // find the food it just created without racing the state update.
-  const reloadFoods = (): Promise<FoodOption[]> =>
-    api('/foods?limit=300&depth=0&sort=name')
-      .then(async (res) => {
-        if (!res.ok) throw new Error('could not load foods')
-        const data = (await res.json()) as {
-          docs: { id: number; name: string; isCombo?: boolean; gramsPerServing?: number | null }[]
-        }
-        setFoods(data.docs)
-        return data.docs
-      })
-      .catch((e: Error) => {
-        setError(e.message)
-        return []
-      })
-
-  const loadFoods = () => {
-    if (foods.length > 0) return
-    void api('/foods?limit=300&depth=0&sort=name')
-      .then(async (res) => {
-        if (!res.ok) throw new Error('could not load foods')
-        const data = (await res.json()) as {
-          docs: { id: number; name: string; isCombo?: boolean; gramsPerServing?: number | null }[]
-        }
-        setFoods(data.docs)
-      })
-      .catch((e: Error) => setError(e.message))
+  const closeSwap = () => {
+    setSwapRow(null)
+    leaveDialog()
   }
-
+  // A picker opens on the list it has and asks for a fresh one: the other member
+  // may have added a food since.
   const openSwap = (row: FoodStateRow) => {
+    leaveDialog()
     setSwapRow(row)
-    loadFoods()
+    void refreshFoods()
   }
 
-  // A finished scan already KNOWS whether the barcode names a food we have: the
-  // scan endpoint answers that in the same response (ADR 0001), so no second
-  // `/foods?where[barcode][equals]` request is needed. Only a genuinely new
-  // barcode reaches the confirm-and-correct form.
+  // A packet we already have must not wait for Open Food Facts, or fail with it, so
+  // the food list is asked for beside the scan and a match opens at once. The scan
+  // runs on behind it and still writes the history row.
   //
-  // Matching is strictly by barcode, never by name: a renamed food still IS the
-  // same product, and a fuzzy name match could pick a plausibly-wrong food,
-  // which is this app's forbidden failure mode. If the food cannot be found in
-  // the refreshed list we fall through to the form, and the unique barcode index
-  // backstops the save.
+  // Matched strictly by barcode, never by name, and only in a list asked for after
+  // the scan: on the list already on screen the barcode may since have moved, and a
+  // wrong food is this app's forbidden failure mode. With no food found, the unique
+  // barcode index backstops the save.
+  const lookUpForDay = async (barcode: string): Promise<ScanLookup> => {
+    const asked = lookUpBarcode(barcode)
+    // Not through `refreshFoods`: a scan can be cancelled, and a new packet needs no
+    // list, so this request must not decide the page's list or its error.
+    const listed = fetchFoods()
+      .then((docs) => docs.find((food) => food.barcode === barcode))
+      .catch(() => undefined)
+    // Only a new packet can be settled without the list.
+    const food = await Promise.race([
+      listed,
+      asked.then((answer) => (answer.ok && answer.existingFoodId === null ? undefined : listed)),
+    ])
+    if (!food) return asked
+    const found = { existingFoodId: food.id, existingFood: food }
+    return { ok: true, prefill: null, reason: null, previous: null, ...found }
+  }
+
   const handleScanDone = async (outcome: ScanOutcome) => {
     setScanning(false)
     if (outcome.existingFoodId !== null) {
-      // Refresh the list so the picker's Back view is current, and take the
-      // food's full row from it rather than rebuilding a partial one.
-      const foods = await reloadFoods()
-      const known = foods.find((food) => food.id === outcome.existingFoodId)
+      setError(null)
+      // So the picker's Back view is current too.
+      if (outcome.existingFood) void refreshFoods()
+      // The cms can know a food the scan's list did not have: that list failed, or
+      // the other member saved the food in between. Asked for here and not in
+      // `lookUpForDay`, which runs on after a Cancel.
+      const known =
+        outcome.existingFood ??
+        (await loadFoods())?.find((food) => food.id === outcome.existingFoodId)
       if (known) {
-        // A known packet: skip the form, open the add flow on its amount step.
         setAddFocus(known)
         setAdding(true)
         return
@@ -414,23 +459,7 @@ function DailyView() {
   const [comboEditRow, setComboEditRow] = useState<FoodStateRow | null>(null)
   const openComboEdit = (row: FoodStateRow) => {
     setComboEditRow(row)
-    loadFoods()
-  }
-
-  const doRemove = async () => {
-    if (!swapRow) return
-    setBusy(true)
-    setError(null)
-    try {
-      const res = await api(`/check-offs/${swapRow.id}`, { method: 'DELETE' })
-      if (!res.ok) throw new Error('could not remove the item')
-      setSwapRow(null)
-      await refetch()
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
+    void refreshFoods()
   }
 
   // A refusal or a network failure keeps the dialog open and says why inside
@@ -441,21 +470,20 @@ function DailyView() {
     refused: string,
     close: () => void,
   ) => {
+    const left = dialogsLeft.current
     setBusy(true)
+    setError(null)
     setDialogError(null)
     try {
       try {
-        const res = await write()
-        if (!res.ok) {
-          const data = (await res.json().catch(() => ({}))) as { error?: string }
-          throw new Error(data.error ?? refused)
-        }
+        await expectOk(await write(), refused)
       } catch (e) {
-        setDialogError((e as Error).message)
+        const showError = left === dialogsLeft.current ? setDialogError : setError
+        showError((e as Error).message)
         return
       }
-      close()
-      await refetch().catch((e: Error) => setError(e.message))
+      if (left === dialogsLeft.current) close()
+      await loadDay()
     } finally {
       setBusy(false)
     }
@@ -493,10 +521,34 @@ function DailyView() {
 
   const doQuickRemove = (row: QuickStateRow) =>
     writeFromDialog(
-      () => api(`/check-offs/${row.id}`, { method: 'DELETE' }),
+      () => api(`/check-offs/${row.id}?depth=0`, { method: 'DELETE' }),
       'could not remove the quick entry',
       closeQuick,
     )
+
+  // The x on a calorie-log row (wellness#142). There is no dialog, so a failure
+  // goes to the page. The rows hold still, their buttons off, for as long as a
+  // double tap lasts: a fast reply would slide the next row's x under the second tap.
+  const doLogRemove = async (row: StateRow) => {
+    setBusy(true)
+    setError(null)
+    try {
+      const [res] = await Promise.all([
+        api(`/check-offs/${row.id}?depth=0`, { method: 'DELETE' }),
+        new Promise((done) => setTimeout(done, DOUBLE_TAP_MS)),
+      ])
+      if (!res.ok) throw new Error('could not remove the item')
+      // Gone on the server, so gone here even if the reload fails.
+      setState((prev) =>
+        prev ? { ...prev, rows: prev.rows.filter((r) => r.id !== row.id) } : prev,
+      )
+      await loadDay()
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
 
   // Add an item that is not in today's plan. Adding a food already in that meal
   // sums into its row, server-side, so there is nothing to reconcile here. In
@@ -522,9 +574,8 @@ function DailyView() {
       closeAdd,
     )
 
-  // v2 AC 22: change how much of a row you actually had. This did not exist:
-  // a row's quantity came from the template and nothing could change it.
-  // Ephemeral, like a swap - the template is never written back to.
+  // v2 AC 22: change how much of a row you actually had. For today only, like a
+  // swap: the template is never written back to.
   const doAmount = async (row: FoodStateRow, amount: AmountValue) => {
     setBusy(true)
     setError(null)
@@ -543,7 +594,7 @@ function DailyView() {
         throw new Error(data.error ?? 'could not change the amount')
       }
       setAmountRow(null)
-      await refetch()
+      await loadDay()
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -551,28 +602,24 @@ function DailyView() {
     }
   }
 
-  const doSwap = async (foodId: number) => {
-    if (!swapRow) return
-    setBusy(true)
-    setError(null)
-    try {
-      const res = await api('/daily/swap', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rowId: swapRow.id, foodId }),
-      })
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string }
-        throw new Error(data.error ?? 'could not swap the item')
-      }
-      setSwapRow(null)
-      await refetch()
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
+  const doSwap = (row: FoodStateRow, foodId: number) =>
+    writeFromDialog(
+      () =>
+        api('/daily/swap', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rowId: row.id, foodId }),
+        }),
+      'could not swap the item',
+      closeSwap,
+    )
+
+  const doRemove = (row: FoodStateRow) =>
+    writeFromDialog(
+      () => api(`/check-offs/${row.id}?depth=0`, { method: 'DELETE' }),
+      'could not remove the item',
+      closeSwap,
+    )
 
   const toggleRow = async (row: FoodStateRow) => {
     if (!state) return
@@ -591,21 +638,25 @@ function DailyView() {
           }
         : prev,
     )
-    try {
-      const res = await api(`/check-offs/${row.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ checked: next }),
-      })
-      if (!res.ok) throw new Error('check-off failed')
-      // Refetch on SUCCESS too, not only on failure: the totals bar now shows
-      // what has been eaten, and that number lives on the server (the site
-      // renders macros, it never sums them). Without this the checkbox would
-      // move and the totals would not.
-      await refetch()
-    } catch {
-      await refetch().catch(() => setError('could not sync your check-off'))
-    }
+    const saving = { checked: next }
+    savingChecks.current.set(row.id, saving)
+    setError(null)
+    const saved = await api(`/check-offs/${row.id}?depth=0`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ checked: next }),
+    }).then(
+      (res) => res.ok,
+      () => false,
+    )
+    // A second tap on this row has its own save, which still holds it.
+    if (savingChecks.current.get(row.id) === saving) savingChecks.current.delete(row.id)
+    // Reload on SUCCESS too, not only on failure: the totals bar shows what has
+    // been eaten, and that number lives on the server (the site renders macros,
+    // it never sums them). Without this the checkbox would move and the totals
+    // would not.
+    if (saved) await loadDay()
+    else if (!(await loadDay())) setError('could not sync your check-off')
   }
 
   if (!state) {
@@ -615,7 +666,7 @@ function DailyView() {
         <p className="animate-pulse text-sm text-neutral-500" role="status">
           Loading your day...
         </p>
-        {error ? <ErrorLine message={error} /> : null}
+        {pageError ? <ErrorLine message={pageError} /> : null}
       </main>
     )
   }
@@ -629,19 +680,28 @@ function DailyView() {
   return (
     <main
       className="mx-auto flex min-h-screen max-w-md flex-col gap-4 p-4"
-      // The totals bar is FIXED, so the page has to reserve its height - and that
-      // height includes the home-indicator inset on an iPhone. A fixed pb-28 did
-      // not, so "Reset my day" sat under the bar (reported from a real device; the
-      // e2e viewport has no safe-area inset, so no test can catch this).
+      // The totals bar is FIXED, so the page reserves its height, which on an iPhone
+      // includes the home-indicator inset. Without it "Reset my day" sits under the
+      // bar, and no test can catch that: the e2e viewport has no inset.
       style={{ paddingBottom: 'calc(9.5rem + env(safe-area-inset-bottom, 0px))' }}
     >
       <Header name={me?.name} weightTrackerEnabled={Boolean(me?.weightTrackerEnabled)} />
-      {error ? <ErrorLine message={error} /> : null}
+      {pageError ? <ErrorLine message={pageError} /> : null}
 
-      {state.proteinGuideGrams ? (
-        <p className="text-sm text-neutral-600" data-testid="protein-guide">
-          Protein: aim for about {state.proteinGuideGrams} g today
-        </p>
+      {state.proteinGuideGrams ||
+      (typeof state.steps === 'number' && Number.isFinite(state.steps)) ? (
+        <div className="flex flex-col gap-1">
+          {state.proteinGuideGrams ? (
+            <p className="text-sm text-neutral-600" data-testid="protein-guide">
+              Protein: aim for about {state.proteinGuideGrams} g today
+            </p>
+          ) : null}
+          {typeof state.steps === 'number' && Number.isFinite(state.steps) ? (
+            <p className="text-sm text-neutral-600" data-testid="daily-steps">
+              Steps: {state.steps.toLocaleString('en-US')} today
+            </p>
+          ) : null}
+        </div>
       ) : null}
 
       {needsDinner ? (
@@ -668,6 +728,7 @@ function DailyView() {
                   <button
                     type="button"
                     disabled={busy}
+                    aria-pressed={isMine}
                     onClick={() => void submitAnswers({ dinner: dinner.id })}
                     className={`flex min-h-[44px] w-full items-center justify-between rounded-lg border px-4 py-2 text-left text-base ${
                       isMine
@@ -718,6 +779,7 @@ function DailyView() {
                 key={answer}
                 type="button"
                 disabled={busy}
+                aria-pressed={day?.gateAnswer === answer}
                 onClick={() => void submitAnswers({ gateAnswer: answer })}
                 className={`min-h-[44px] flex-1 rounded-lg border px-4 py-2 text-base capitalize ${
                   day?.gateAnswer === answer
@@ -741,7 +803,7 @@ function DailyView() {
             />
           ) : null}
 
-          <TodaysWorkouts logs={workoutLogs} />
+          <TodaysWorkouts logs={workouts.filter((log) => log.date === state.date).reverse()} />
 
           {state.noTemplate ? (
             <section className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm">
@@ -760,9 +822,11 @@ function DailyView() {
           {caloriesOnly ? (
             <CalorieLog<FoodStateRow, QuickStateRow>
               rows={state.rows}
+              busy={busy}
               onOpen={openSwap}
               onEditAmount={setAmountRow}
               onOpenQuick={setQuickRow}
+              onRemove={(row) => void doLogRemove(row)}
             />
           ) : state.rows.length > 0 ? (
             <CheckOffList
@@ -795,7 +859,7 @@ function DailyView() {
                 setAdding(true)
                 // The food list is lazy-loaded on first picker open (openSwap
                 // does the same); without this the Add dialog opens empty.
-                loadFoods()
+                void refreshFoods()
               }}
               data-testid="add-item"
               className="min-h-[44px] w-full rounded-lg border border-indigo-200 bg-indigo-50 px-4 text-sm font-medium text-indigo-800"
@@ -816,6 +880,7 @@ function DailyView() {
             <AddPicker
               key={addFocus?.id ?? 'list'}
               foods={foods}
+              foodsError={foodsError}
               initialFood={addFocus}
               remaining={state.remaining}
               calorieTarget={state.targets.calories}
@@ -843,13 +908,14 @@ function DailyView() {
 
           {creatingCombo ? (
             <NewComboForm
-              foods={foods}
+              foods={foods ?? []}
               onSaved={(foodId) => {
+                setError(null)
                 setCreatingCombo(false)
                 // Same landing as a scan: the combo was created to be eaten, so
                 // the add flow opens straight on its amount step.
-                void reloadFoods().then((docs) => {
-                  setAddFocus(docs.find((f) => f.id === foodId) ?? null)
+                void loadFoods().then((docs) => {
+                  setAddFocus(docs?.find((f) => f.id === foodId) ?? null)
                   setAdding(true)
                 })
               }}
@@ -858,21 +924,25 @@ function DailyView() {
           ) : null}
 
           {scanning ? (
-            <ScanSheet onDone={(outcome) => void handleScanDone(outcome)} onClose={() => setScanning(false)} />
+            <ScanSheet
+              ask={lookUpForDay}
+              onDone={(outcome) => void handleScanDone(outcome)}
+              onClose={() => setScanning(false)}
+            />
           ) : null}
 
           {scanOutcome ? (
             <NewFoodForm
               outcome={scanOutcome}
               onSaved={(foodId) => {
+                setError(null)
                 setScanOutcome(null)
-                // AC 21: the new food must be pickable straight away. The list is
-                // cached and loadFoods will not refetch over a cache, so force it.
+                // AC 21: the new food must be pickable straight away.
                 // Then open the add flow directly on the new food's amount step:
                 // the member scanned it because they are eating it, so "find it
                 // in the list again" was a step with no information in it.
-                void reloadFoods().then((docs) => {
-                  setAddFocus(docs.find((f) => f.id === foodId) ?? null)
+                void loadFoods().then((docs) => {
+                  setAddFocus(docs?.find((f) => f.id === foodId) ?? null)
                   setAdding(true)
                 })
               }}
@@ -905,30 +975,30 @@ function DailyView() {
               row={swapRow}
               caloriesOnly={caloriesOnly}
               foods={foods}
+              foodsError={foodsError}
               busy={busy}
-              onPick={doSwap}
-              onRemove={doRemove}
-              onClose={() => setSwapRow(null)}
+              error={dialogError}
+              onPick={(foodId) => void doSwap(swapRow, foodId)}
+              onRemove={() => void doRemove(swapRow)}
+              onClose={closeSwap}
             />
           ) : null}
 
           {comboEditRow ? (
             <ComboEditor
               row={comboEditRow}
-              foods={foods}
+              foods={foods ?? []}
               onSaved={async () => {
+                setError(null)
                 setComboEditRow(null)
-                await refetch().catch(() => {})
+                await loadDay()
               }}
               onClose={() => setComboEditRow(null)}
             />
           ) : null}
 
-          {/* Visible whenever the day exists, not only when food rows do: reset
-              clears the generation stamp (and any check-offs), which is exactly
-              the way back when zero rows are on screen - every row removed, an
-              empty template, or no template at all. Gating on rows alone hid
-              the button in the one state where reset is the way out.
+          {/* Shown once the day has rows or an answer. With no rows on screen,
+              reset is the way back: it clears the generation stamp.
               Hidden in calories mode: reset deletes every row for today,
               including the hidden plan rows a switch back must restore. */}
           {!caloriesOnly &&
@@ -982,30 +1052,10 @@ function Header({
           {name ? <span className="text-sm text-neutral-600">{name}</span> : null}
         </div>
         <nav className="flex items-center gap-2">
-          <Link
-            to="/scan"
-            className="inline-flex min-h-[44px] min-w-[44px] flex-auto items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-2.5 text-sm font-medium text-indigo-800"
-          >
-            Scan
-          </Link>
-          <Link
-            to="/workouts"
-            className="inline-flex min-h-[44px] min-w-[44px] flex-auto items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-2.5 text-sm font-medium text-indigo-800"
-          >
-            Workouts
-          </Link>
-          <Link
-            to="/weight"
-            className="inline-flex min-h-[44px] min-w-[44px] flex-auto items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-2.5 text-sm font-medium text-indigo-800"
-          >
-            Weight
-          </Link>
-          <Link
-            to="/account"
-            className="inline-flex min-h-[44px] min-w-[44px] flex-auto items-center justify-center whitespace-nowrap rounded-lg bg-indigo-100 px-2.5 text-sm font-medium text-indigo-800"
-          >
-            Account
-          </Link>
+          <NavButton to="/scan" className="flex-auto px-2.5">Scan</NavButton>
+          <NavButton to="/workouts" className="flex-auto px-2.5">Workouts</NavButton>
+          <NavButton to="/weight" className="flex-auto px-2.5">Weight</NavButton>
+          <NavButton to="/account" className="flex-auto px-2.5">Account</NavButton>
         </nav>
       </header>
     )
@@ -1016,37 +1066,27 @@ function Header({
       <h1 className="text-xl font-bold text-indigo-900">Wellness</h1>
       <nav className="flex items-center gap-3">
         {name ? <span className="text-sm text-neutral-600">{name}</span> : null}
-        <Link to="/scan" className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800">
-          Scan
-        </Link>
-        <Link to="/workouts" className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800">
-          Workouts
-        </Link>
-        <Link to="/account" className="inline-flex min-h-[44px] items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800">
-          Account
-        </Link>
+        <NavButton to="/scan">Scan</NavButton>
+        <NavButton to="/workouts">Workouts</NavButton>
+        <NavButton to="/account">Account</NavButton>
       </nav>
     </header>
   )
 }
 
 /**
- * The combo badge. It LINKS only when given a `to` (the day row), because that
- * is the only place where navigating away makes sense: in the picker a tap
- * means "choose this food", and in the editor you are already looking at the
- * components. With no `to` it renders exactly as it always has.
+ * The combo badge. It links only when given a `linkTo` (the day row): in the
+ * picker a tap means "choose this food", and in the editor you are already
+ * looking at the components.
  */
 function ComboBadge({
   edited,
   linkTo,
 }: {
   edited?: boolean
-  // The combo and the row it was opened from. Typed params/search rather than a
-  // hand-built "/food/1?rowId=2" string: that only worked because the router
-  // happens to pass a path containing no `$` through verbatim, and a router
-  // upgrade that encoded it would silently drop the rowId - which would show a
-  // member the SHARED combo when they had edited it for today, the exact
-  // confusion this feature exists to prevent.
+  // The combo and the row it was opened from. Typed params and search, never a
+  // hand-built "/food/1?rowId=2" string: if the router encoded that, the rowId
+  // would be lost and a member who edited the combo for today would see the SHARED one.
   linkTo?: { comboId: number; rowId: number }
 }) {
   const className =
@@ -1067,31 +1107,33 @@ function ComboBadge({
   )
 }
 
-type WorkoutLogSummary = { id: number; dayName: string; programName: string; exercises: number }
-
-function TodaysWorkouts({ logs }: { logs: WorkoutLogSummary[] }) {
+function TodaysWorkouts({ logs }: { logs: SessionSummary[] }) {
   if (logs.length === 0) return null
   return (
     <section
       aria-label="Today's workout"
       className="flex flex-col gap-1 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-sm"
     >
-      {logs.map((log) => (
-        <div key={log.id} className="flex min-h-[44px] items-center justify-between gap-2">
-          <span>
-            Workout: <strong>{log.dayName}</strong>
-            {log.programName ? ` (${log.programName})` : ''},{' '}
-            {log.exercises === 1 ? '1 exercise' : `${log.exercises} exercises`} logged
-          </span>
-          <Link
-            to="/workouts/$sessionId"
-            params={{ sessionId: String(log.id) }}
-            className="inline-flex min-h-[44px] shrink-0 items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
-          >
-            View
-          </Link>
-        </div>
-      ))}
+      {logs.map((log) => {
+        const detail = sessionDetail(log)
+        const exercises = log.entries?.length ?? 0
+        return (
+          <div key={log.id} className="flex min-h-[44px] items-center justify-between gap-2">
+            <span>
+              Workout: <strong>{sessionTitle(log)}</strong>
+              {detail ? ` (${detail})` : ''},{' '}
+              {exercises === 1 ? '1 exercise' : `${exercises} exercises`} logged
+            </span>
+            <Link
+              to="/workouts/$sessionId"
+              params={{ sessionId: String(log.id) }}
+              className="inline-flex min-h-[44px] shrink-0 items-center rounded-lg bg-indigo-100 px-3 text-sm font-medium text-indigo-800"
+            >
+              View
+            </Link>
+          </div>
+        )
+      })}
     </section>
   )
 }
@@ -1132,16 +1174,6 @@ function AnswerSummary(props: {
 // still counts, so it gets its own group, after Meal 6 (never "Meal null").
 const LOGGED_GROUP = 'logged'
 
-const SLOT_LABELS: Record<string, string> = {
-  '1': 'Meal 1',
-  '2': 'Meal 2',
-  '3': 'Meal 3',
-  '4': 'Meal 4',
-  '5': 'Meal 5',
-  '6': 'Meal 6',
-  [LOGGED_GROUP]: 'Logged',
-}
-
 const groupOf = (row: StateRow): string => row.mealSlot ?? LOGGED_GROUP
 
 function CheckOffList({
@@ -1168,7 +1200,7 @@ function CheckOffList({
         // group label sits on the card border in a shadowed chip.
         <fieldset key={slot} className="rounded-lg border border-indigo-200 bg-indigo-50">
           <legend className="ml-3 rounded bg-indigo-50 px-2 text-sm font-semibold uppercase tracking-wide text-neutral-600 shadow-sm">
-            {SLOT_LABELS[slot] ?? `Meal ${slot}`}
+            {slot === LOGGED_GROUP ? 'Logged' : `Meal ${slot}`}
           </legend>
           <ul className="flex flex-col divide-y divide-indigo-100">
             {rows
@@ -1196,11 +1228,9 @@ function CheckOffList({
                   <li key={row.id}>
                     {/* Real labeled checkbox; the label is the tap target and
                         is at least 44px tall at full width (AC 12). */}
-                    {/* flex-wrap + min-w-0: a combo row carries THREE buttons (Edit,
-                        Amount, Swap) and they cannot fit beside the name on a 390px
-                        phone. Without this the last one runs off the right edge
-                        (reported from a real device). The actions now drop to their
-                        own line instead. */}
+                    {/* flex-wrap: a combo row has three buttons (Edit, Amount, Swap),
+                        which do not fit beside the name on a 390px phone, so they
+                        drop to their own line. */}
                     <label className="flex min-h-[44px] cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
                       <input
                         type="checkbox"
@@ -1208,12 +1238,9 @@ function CheckOffList({
                         onChange={() => onToggle(row)}
                         className="h-6 w-6 shrink-0 accent-indigo-600"
                       />
-                      {/* A MINIMUM width, not min-w-0. With min-w-0 the name shrank
-                          to make room for the buttons instead of the buttons wrapping,
-                          so a combo row squeezed the name to a sliver and clipped the
-                          COMBO badge. Giving the name a floor means the action group
-                          has nowhere to go but the next line, which is what we want:
-                          vertical space is cheap here, horizontal space is not. */}
+                      {/* A minimum width, never min-w-0: the floor is what makes the
+                          buttons wrap. Without it the name shrinks to a sliver and the
+                          COMBO badge is clipped. */}
                       <span
                         className={`min-w-[9rem] flex-1 text-base ${row.checked ? 'text-neutral-400 line-through' : ''}`}
                       >
@@ -1298,6 +1325,7 @@ function FoodPicker({
   title,
   description,
   foods,
+  foodsError,
   excludeFoodId,
   busy,
   error,
@@ -1309,7 +1337,13 @@ function FoodPicker({
 }: {
   title: string
   description: string
-  foods: FoodOption[]
+  /** Null until a list has loaded. */
+  foods: FoodOption[] | null
+  /**
+   * Why the last load the member waited on failed. An older list may still be
+   * shown, without the food just created, so nothing is said not to match.
+   */
+  foodsError: string | null
   excludeFoodId?: number
   busy: boolean
   /** Why the last write from this dialog failed. Kept outside the scroll area, so it is in sight. */
@@ -1322,7 +1356,8 @@ function FoodPicker({
   children?: React.ReactNode
 }) {
   const [search, setSearch] = useState('')
-  const matches = foods.filter(
+  const shownError = error ?? foodsError
+  const matches = (foods ?? []).filter(
     (f) => f.id !== excludeFoodId && f.name.toLowerCase().includes(search.toLowerCase()),
   )
   return (
@@ -1370,12 +1405,20 @@ function FoodPicker({
                 </button>
               </li>
             ))}
-            {matches.length === 0 ? (
-              <li className="p-2 text-sm text-neutral-500">No foods match.</li>
+            {matches.length === 0 && !foodsError ? (
+              <li className="p-2 text-sm text-neutral-500">
+                {foods ? (
+                  'No foods match.'
+                ) : (
+                  <p className="animate-pulse" role="status">
+                    Loading foods...
+                  </p>
+                )}
+              </li>
             ) : null}
           </ul>
         </div>
-        {error ? <ErrorLine message={error} /> : null}
+        {shownError ? <ErrorLine message={shownError} /> : null}
         {onRemove ? (
           <button
             type="button"
@@ -1402,15 +1445,19 @@ function SwapPicker({
   row,
   caloriesOnly,
   foods,
+  foodsError,
   busy,
+  error,
   onPick,
   onRemove,
   onClose,
 }: {
   row: FoodStateRow
   caloriesOnly: boolean
-  foods: FoodOption[]
+  foods: FoodOption[] | null
+  foodsError: string | null
   busy: boolean
+  error: string | null
   onPick: (foodId: number) => void
   onRemove: () => void
   onClose: () => void
@@ -1424,8 +1471,10 @@ function SwapPicker({
           : 'Keeps the meal slot, quantity, and checked state. Today only; the meal plan is not changed.'
       }
       foods={foods}
+      foodsError={foodsError}
       excludeFoodId={row.food.id}
       busy={busy}
+      error={error}
       onPick={onPick}
       onRemove={onRemove}
       onClose={onClose}
@@ -1441,6 +1490,7 @@ function SwapPicker({
  */
 function AddPicker({
   foods,
+  foodsError,
   initialFood,
   remaining,
   calorieTarget,
@@ -1458,7 +1508,8 @@ function AddPicker({
   mealSlot,
   onMealSlotChange,
 }: {
-  foods: FoodOption[]
+  foods: FoodOption[] | null
+  foodsError: string | null
   /** Open directly on this food's amount step (a scan hit or a just-created
       food). Back still reaches the full list. Mounted per focus via `key`. */
   initialFood?: FoodOption | null
@@ -1485,7 +1536,7 @@ function AddPicker({
   // is missing; a food the fetch cannot resolve simply shows no macro line.
   const [perUnit, setPerUnit] = useState<Map<string, PerUnitEntry>>(() => new Map(perUnitCache))
   useEffect(() => {
-    const missing = foods.filter((f) => !perUnitCache.has(String(f.id))).map((f) => f.id)
+    const missing = (foods ?? []).filter((f) => !perUnitCache.has(String(f.id))).map((f) => f.id)
     if (missing.length === 0) return
     let cancelled = false
     void api(`/daily/per-unit?ids=${missing.join(',')}`)
@@ -1515,10 +1566,8 @@ function AddPicker({
       cancelled = true
     }
   }, [])
-  // The amount is chosen BEFORE the food, because the unit picker depends on the
-  // food's serving weight: a food with none must never be offered grams (AC 14).
-  // Until a food is picked we know no weight, so the control starts in servings
-  // and the unit box appears once a food with a weight is chosen.
+  // The food is picked first, then its amount: the units on offer depend on the
+  // food's serving weight, and a food with none is never offered grams (AC 14).
   const [pending, setPending] = useState<FoodOption | null>(initialFood ?? null)
   const [amount, setAmount] = useState<AmountValue>(() =>
     initialFood?.gramsPerServing
@@ -1544,7 +1593,6 @@ function AddPicker({
             value={amount}
             onChange={setAmount}
             gramsPerServing={pending.gramsPerServing}
-            autoFocus
           />
 
           {error ? (
@@ -1615,6 +1663,7 @@ function AddPicker({
           : 'Adds a food to today only; the meal plan is not changed. Adding a food that is already in that meal adds to it.'
       }
       foods={foods}
+      foodsError={foodsError}
       busy={busy}
       error={error}
       rowDetail={(food) => {
@@ -1627,7 +1676,7 @@ function AddPicker({
         )
       }}
       onPick={(foodId) => {
-        const food = foods.find((f) => f.id === foodId)
+        const food = foods?.find((f) => f.id === foodId)
         if (!food) return
         // Default to the food's own unit: grams when it has a weight, otherwise
         // servings. Never grams for a food with no weight.
@@ -1730,7 +1779,6 @@ function AmountDialog({
           value={value}
           onChange={setValue}
           gramsPerServing={row.food.gramsPerServing}
-          autoFocus
         />
 
         <div className="mt-4 flex gap-2">
@@ -1852,15 +1900,12 @@ function ComboEditor({
     setSaving(true)
     setEditError(null)
     try {
-      const res = await api(`/check-offs/${row.id}`, {
+      const res = await api(`/check-offs/${row.id}?depth=0`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ comboOverride: body }),
       })
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { errors?: { message?: string }[] }
-        throw new Error(data.errors?.[0]?.message ?? 'could not save your change')
-      }
+      await expectPayloadOk(res, 'could not save your change')
       await onSaved()
     } catch (e) {
       setEditError((e as Error).message)

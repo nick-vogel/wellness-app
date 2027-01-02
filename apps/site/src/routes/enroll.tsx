@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 
-import { passkeyEnroll } from '@/lib/auth'
+import { EnrollError, passkeyEnroll } from '@/lib/auth'
 
 export const Route = createFileRoute('/enroll')({
   component: Enroll,
@@ -28,7 +28,7 @@ function Enroll() {
       window.location.href = '/'
     } catch (e) {
       setError(
-        e instanceof Error ? e.message : 'Passkey setup did not complete. Try again.',
+        e instanceof EnrollError ? e.message : 'Passkey setup did not complete. Try again.',
       )
       setBusy(false)
     }

@@ -11,8 +11,8 @@ struct HealthView: View {
                 Section {
                     Text(model.healthLine)
                         .accessibilityIdentifier("health-message")
-                    if model.canConnect {
-                        Button(model.isConnecting ? "Connecting..." : "Connect Apple Health") {
+                    if model.canConnect || model.otherAccount != nil {
+                        Button(connectLabel) {
                             Task { await model.connect() }
                         }
                         .disabled(model.isConnecting)
@@ -27,7 +27,7 @@ struct HealthView: View {
                             .accessibilityIdentifier("health-error")
                     }
                 }
-                if !model.canConnect || model.outcomeLine != nil {
+                if model.otherAccount == nil, !model.canConnect || model.outcomeLine != nil {
                     syncSection
                 }
                 Section {
@@ -42,6 +42,11 @@ struct HealthView: View {
                 }
             }
         }
+    }
+
+    private var connectLabel: String {
+        if model.isConnecting { return "Connecting..." }
+        return model.otherAccount == nil ? "Connect Apple Health" : "Connect your account instead"
     }
 
     private var syncSection: some View {

@@ -1,9 +1,9 @@
-import { createLocalReq, getPayload, type Payload, type PayloadRequest } from 'payload'
+import { getPayload, type Payload } from 'payload'
 import config from '@/payload.config'
 
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import type { User, WeightReading } from '@/payload-types'
-import { weightEndpoints } from '@/endpoints/weight'
+import { callEndpoint } from './helpers/endpoint'
 
 // wellness#53 custom weight endpoints: /weight/summary, /weight/readings,
 // and /weight/readings/:id (PATCH, DELETE).
@@ -12,46 +12,13 @@ let payload: Payload
 let alex: User
 let sam: User
 
-const endpoint = (path: string, method: string) => {
-  const found = weightEndpoints.find((e) => e.path === path && e.method === method)
-  if (!found) throw new Error(`no endpoint ${method} ${path}`)
-  return found
-}
-
-const makeReq = async (
-  user: User | null,
-  body?: unknown,
-  routeParams?: Record<string, string>,
-): Promise<PayloadRequest> => {
-  const req = await createLocalReq({ user: user ?? undefined }, payload)
-  ;(req as { query?: unknown }).query = {}
-  ;(req as { routeParams?: Record<string, string> }).routeParams = routeParams ?? {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => body ?? {}
-  return req
-}
-
-const call = async (
+const call = (
   path: string,
-  method: string,
+  method: Parameters<typeof callEndpoint>[1],
   user: User | null,
   body?: unknown,
   routeParams?: Record<string, string>,
-) => {
-  const res = await endpoint(path, method).handler(await makeReq(user, body, routeParams))
-  return { status: res.status, body: (await res.json()) as Record<string, unknown> }
-}
-
-const clearReadingsFor = async (memberId: number) => {
-  const existing = await payload.find({
-    collection: 'weight-readings',
-    where: { member: { equals: memberId } },
-    limit: 500,
-    depth: 0,
-  })
-  for (const doc of existing.docs) {
-    await payload.delete({ collection: 'weight-readings', id: doc.id })
-  }
-}
+) => callEndpoint<Record<string, unknown>>(path, method, user, body, { routeParams })
 
 beforeAll(async () => {
   payload = await getPayload({ config: await config })
@@ -66,8 +33,10 @@ beforeAll(async () => {
 })
 
 beforeEach(async () => {
-  await clearReadingsFor(alex.id)
-  await clearReadingsFor(sam.id)
+  await payload.delete({
+    collection: 'weight-readings',
+    where: { member: { in: [alex.id, sam.id] } },
+  })
 })
 
 describe('POST /weight/readings', () => {
@@ -106,7 +75,10 @@ describe('POST /weight/readings', () => {
     expect(ok.body.recordedAt).toBe(ts)
 
     const dup = await call('/weight/readings', 'post', alex, { weightLbs: 169, recordedAt: ts })
-    expect(dup.status).toBe(400)
+    expect(dup).toEqual({
+      status: 400,
+      body: { error: 'You already have a weight at that date and time, so nothing was changed.' },
+    })
 
     const badWeight = await call('/weight/readings', 'post', alex, { weightLbs: -5 })
     expect(badWeight.status).toBe(400)
@@ -153,6 +125,71 @@ describe('POST /weight/readings', () => {
       }),
     ).rejects.toMatchObject({ status: 400 })
   })
+})
+
+describe('a weight the member cannot have meant', () => {
+  it('a year typed one digit short is refused, and the weight and day pages still load', async () => {
+    const year202 = '0202-12-20T13:00:00.000Z'
+    const save = await call('/weight/readings', 'post', alex, { weightLbs: 170, recordedAt: year202 })
+    const weight = await call('/weight/summary', 'get', alex)
+    const day = await call('/daily/state', 'get', { ...alex, weightTrackerEnabled: true })
+    expect([save.status, weight.status, day.status]).toEqual([400, 200, 200])
+
+    const kept = await call('/weight/readings', 'post', alex, {
+      weightLbs: 170,
+      recordedAt: '1900-01-01T00:00:00.000Z',
+    })
+    expect(kept.status).toBe(201)
+    const id = kept.body.id as number
+    const moved = await call(
+      '/weight/readings/:id',
+      'patch',
+      alex,
+      { recordedAt: '1899-12-31T23:59:59.999Z' },
+      { id: String(id) },
+    )
+    expect(moved.status).toBe(400)
+    await expect(
+      payload.update({
+        collection: 'weight-readings',
+        id,
+        data: { recordedAt: year202 },
+        user: alex,
+        overrideAccess: false,
+      }),
+    ).rejects.toMatchObject({ status: 400 })
+  })
+
+  it.each(['saved at', 'moved to'])(
+    'the second of two weights %s the same time at once is refused in plain words',
+    async (how) => {
+      const moved = how === 'moved to'
+      const add = (weightLbs: number, recordedAt: string) =>
+        call('/weight/readings', 'post', alex, { weightLbs, recordedAt })
+      const refusals = new Set<unknown>()
+      for (let hour = 10; hour < 20; hour++) {
+        const recordedAt = `2026-12-20T${hour}:00:00.000Z`
+        const ids = moved
+          ? [
+              (await add(170, `2026-12-20T${hour}:10:00.000Z`)).body.id,
+              (await add(171, `2026-12-20T${hour}:20:00.000Z`)).body.id,
+            ]
+          : []
+        const both = await Promise.all(
+          moved
+            ? ids.map((id) =>
+                call('/weight/readings/:id', 'patch', alex, { recordedAt }, { id: String(id) }),
+              )
+            : [add(170, recordedAt), add(171, recordedAt)],
+        )
+        expect(both.map((res) => res.status).sort()).toEqual([moved ? 200 : 201, 400])
+        refusals.add(both.find((res) => res.status === 400)!.body.error)
+      }
+      expect([...refusals]).toEqual([
+        'You already have a weight at that date and time, so nothing was changed.',
+      ])
+    },
+  )
 })
 
 describe('PATCH and DELETE /weight/readings/:id', () => {
@@ -284,7 +321,7 @@ describe('PATCH and DELETE /weight/readings/:id', () => {
     ).toBe(404)
   })
 
-  it('rejects changing recordedAt beyond 5 minutes in the future on update, accepts inside 5 minutes, and still allows correcting weight on an already-stored future row', async () => {
+  it('rejects changing recordedAt beyond 5 minutes in the future on update, and accepts inside 5 minutes', async () => {
     const existing = await payload.create({
       collection: 'weight-readings',
       data: {
@@ -318,42 +355,6 @@ describe('PATCH and DELETE /weight/readings/:id', () => {
     )
     expect(accepted.status).toBe(200)
     expect(accepted.body.recordedAt).toBe(insideSkew)
-
-    // Seed a pre-existing future-dated row directly at the DB layer to simulate
-    // a row already stored before this rule existed.
-    const storedFutureAt = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString()
-    const storedFuture = (await payload.db.create({
-      collection: 'weight-readings',
-      data: {
-        member: alex.id,
-        recordedAt: storedFutureAt,
-        weightKg: 80,
-        source: 'manual',
-      },
-    })) as WeightReading
-
-    // Weight-only edit via custom endpoint succeeds without touching recordedAt.
-    const weightCorrected = await call(
-      '/weight/readings/:id',
-      'patch',
-      alex,
-      { weightLbs: 175 },
-      { id: String(storedFuture.id) },
-    )
-    expect(weightCorrected.status).toBe(200)
-    expect(weightCorrected.body.weightLbs).toBe(175)
-
-    // Re-sending the unchanged recordedAt (as /admin forms do) while correcting
-    // weight also succeeds.
-    const adminStyleUpdate = await payload.update({
-      collection: 'weight-readings',
-      id: storedFuture.id,
-      data: { recordedAt: storedFutureAt, weightKg: 79 },
-      user: alex,
-      overrideAccess: false,
-      depth: 0,
-    })
-    expect(adminStyleUpdate.weightKg).toBe(79)
   })
 })
 

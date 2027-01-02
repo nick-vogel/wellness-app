@@ -1,7 +1,7 @@
 import type { CheckOff, User } from '@/payload-types'
 
-// Anything but an explicit 'calories' is macros: a null or missing mode (a row
-// written before wellness#50, or a partial user object) keeps today's day.
+// Anything but an explicit 'calories' is macros, a null mode and a partial user
+// object included.
 export const isCaloriesOnly = (user: Pick<User, 'trackingMode'>): boolean =>
   user.trackingMode === 'calories'
 

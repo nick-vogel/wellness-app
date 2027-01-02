@@ -2,9 +2,6 @@ import { describe, it, expect } from 'vitest'
 
 import { dateStringInTz, todayInHousehold, isDateString } from '@/lib/day'
 
-// The plan's Step 1 gate: midnight straddle in America/New_York (including a
-// UTC date that differs), tz value changing the boundary, DST transitions.
-
 describe('day-boundary helper', () => {
   it('resolves instants straddling midnight in America/New_York', () => {
     // 2026-07-08 23:59 EDT = 2026-07-09 03:59 UTC (UTC date already differs)
@@ -30,6 +27,8 @@ describe('day-boundary helper', () => {
     expect(dateStringInTz(new Date('2026-03-08T07:01:00Z'), 'America/New_York')).toBe('2026-03-08')
     // The evening before the offset change still lands on 03-07.
     expect(dateStringInTz(new Date('2026-03-08T04:59:00Z'), 'America/New_York')).toBe('2026-03-07')
+    // From 03-09 the new offset holds: 04:01 UTC = 00:01 EDT, still 23:01 on 03-08 in EST.
+    expect(dateStringInTz(new Date('2026-03-09T04:01:00Z'), 'America/New_York')).toBe('2026-03-09')
   })
 
   it('resolves DST transition days correctly (fall back)', () => {
@@ -51,7 +50,7 @@ describe('day-boundary helper', () => {
     expect(() => dateStringInTz(new Date(), 'Not/AZone')).toThrow()
   })
 
-  it('isDateString guards query-param input', () => {
+  it('isDateString takes only a YYYY-MM-DD string', () => {
     expect(isDateString('2026-07-08')).toBe(true)
     expect(isDateString('2026-7-8')).toBe(false)
     expect(isDateString('tomorrow')).toBe(false)

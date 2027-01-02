@@ -2,9 +2,9 @@ import { baseName, beginGateRun, report, runPlaywright, specFiles, type Item } f
 
 // GATE: every spec file passes ALONE, in a fresh invocation.
 //
-// One invocation per file (8 today), each with its own global-setup, so nothing
-// a sibling spec created is available. This is the coarsest of the three gates
-// and the one a developer reaches for after fixing a single spec.
+// One invocation per file, each with its own global-setup, so nothing a sibling
+// spec created is available. This is the coarsest of the three gates and the one
+// a developer reaches for after fixing a single spec.
 //
 // Optional filter arguments scope it to a subset:
 //   pnpm exec tsx tests/e2e/gates/gate-each-file.ts daily-view scan

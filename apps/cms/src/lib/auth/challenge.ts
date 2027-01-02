@@ -1,5 +1,7 @@
 import crypto from 'crypto'
 
+import { secureCookies } from './webauthn'
+
 // Stateless ceremony-challenge transport: an HMAC-signed, purpose-bound,
 // 5-minute cookie instead of a challenges collection (two-user app,
 // single-instance deploy). Signed with the runtime payload.secret.
@@ -47,18 +49,16 @@ export function verifyChallenge(
   }
 }
 
+const attributes = ['Path=/', 'HttpOnly', 'SameSite=Lax', ...(secureCookies ? ['Secure'] : [])]
+
 export function challengeCookie(value: string): string {
-  return [`${CHALLENGE_COOKIE}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=300'].join(
-    '; ',
-  )
+  return [`${CHALLENGE_COOKIE}=${value}`, ...attributes, 'Max-Age=300'].join('; ')
 }
 
 export function clearChallengeCookie(): string {
   return [
     `${CHALLENGE_COOKIE}=`,
-    'Path=/',
-    'HttpOnly',
-    'SameSite=Lax',
+    ...attributes,
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
   ].join('; ')

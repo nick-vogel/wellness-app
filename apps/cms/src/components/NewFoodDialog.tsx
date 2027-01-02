@@ -4,7 +4,9 @@ import { Button } from '@payloadcms/ui'
 import React, { useState } from 'react'
 
 import type { Food } from '@/payload-types'
+import { writeDoc } from './adminFetch'
 import type { PickedFood } from './FoodPicker'
+import { inputStyle } from './inputStyle'
 
 // Inline new-PLAIN-food creation from the grid (Phase 1, Step 6). Posts to
 // /api/foods with isCombo:false, reusing the Foods collection's own validation
@@ -13,15 +15,6 @@ import type { PickedFood } from './FoodPicker'
 // client-side re-validation: whatever the server rejects, its message shows. This
 // is the app's plausible-wrong-number surface, so it gets no shortcut over the
 // Foods editor.
-
-const inputStyle: React.CSSProperties = {
-  width: '100%',
-  padding: '0.5rem',
-  border: '1px solid var(--theme-elevation-150)',
-  borderRadius: '3px',
-  background: 'var(--theme-input-bg, var(--theme-elevation-0))',
-  color: 'var(--theme-elevation-800)',
-}
 
 const numOrUndef = (s: string): number | undefined => (s.trim() === '' ? undefined : Number(s))
 
@@ -43,29 +36,22 @@ export const NewFoodDialog: React.FC<{
     setBusy(true)
     setError(null)
     try {
-      const res = await fetch('/api/foods', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const doc = await writeDoc<Pick<Food, 'id' | 'name' | 'gramsPerServing'>>(
+        'POST',
+        '/api/foods',
+        {
           name,
           isCombo: false,
           barcode: barcode.trim() === '' ? undefined : barcode.trim(),
           gramsPerServing: numOrUndef(gramsPerServing),
           macros: Object.fromEntries(MACROS.map((m) => [m, numOrUndef(macros[m] ?? '')])),
-        }),
-      })
-      const body = (await res.json()) as {
-        doc?: Pick<Food, 'id' | 'name' | 'gramsPerServing'>
-        errors?: { message?: string }[]
-      }
-      if (!res.ok || !body.doc) {
-        throw new Error(body.errors?.[0]?.message ?? 'Could not create the food.')
-      }
+        },
+        'Could not create the food.',
+      )
       onCreated({
-        id: String(body.doc.id),
-        name: body.doc.name,
-        gramsPerServing: body.doc.gramsPerServing ?? null,
+        id: String(doc.id),
+        name: doc.name,
+        gramsPerServing: doc.gramsPerServing ?? null,
         isCombo: false,
       })
     } catch (e) {

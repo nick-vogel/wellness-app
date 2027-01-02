@@ -11,9 +11,9 @@ export const PHONE = { width: 390, height: 844 }
  * in their OWN time slot, sized by the PROJECT timeout, and
  * `testInfo.setTimeout()` inside a test body does not touch it.
  * `playwright.config.ts` sets no `timeout`, so that slot is Playwright's 30s
- * default, while every one of these hooks has to boot Payload through
- * `pnpm enroll` (a subprocess), run a real WebAuthn ceremony, and then do its
- * actual work. Some pay that twice.
+ * default, while every one of these hooks has to run a real WebAuthn ceremony
+ * against dev servers that compile on first load, and then do its actual work.
+ * Some pay that twice.
  *
  * The cost of an overrun is not a slow test, it is a silent breach of the
  * independence contract: a `beforeAll` that times out fails every test in its
@@ -32,12 +32,14 @@ export const gotoHydrated = async (page: Page, url: string) => {
 }
 
 /**
- * The screenshot-directory convention, `test-results/<slug>`.
- *
- * This one is a FUNCTION rather than a constant on purpose. The two `SHOT_DIR`
- * copies it replaces held DIFFERENT values (`test-results/workout-logging` and
- * `test-results/daily-walkthrough`), so the thing actually duplicated between
- * them was the convention, not the string. Picking either value would have
- * silently rewritten one spec's output path; parameterising keeps both exact.
+ * Makes every camera frame decode to `barcode`, from the page's next load on.
+ * `null` is a camera that runs and never finds one. The seam is in
+ * `apps/site/src/lib/barcode.ts`, and with it set the real decoder never loads.
  */
+export const primeDecode = (page: Page, barcode: string | null) =>
+  page.addInitScript((code) => {
+    ;(globalThis as { __wellnessDecode__?: string | null }).__wellnessDecode__ = code
+  }, barcode)
+
+/** Where a spec saves its screenshots. */
 export const shotDir = (slug: string): string => `test-results/${slug}`

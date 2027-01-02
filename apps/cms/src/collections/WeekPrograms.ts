@@ -15,9 +15,8 @@ export const WeekPrograms: CollectionConfig = {
   },
   hooks: {
     beforeDelete: [
-      // A session log's required `program` field would be nulled by this
-      // delete on Postgres, silently destroying which program a historical
-      // session ran under - the exact context the field exists to preserve.
+      // This delete would null `program` on past session logs (ON DELETE SET
+      // NULL), losing which program a session ran under.
       async ({ id, req }) => {
         const logs = await req.payload.find({
           collection: 'session-logs',

@@ -1,32 +1,27 @@
 import { expect, test, type Page } from '@playwright/test'
 
 import type { User } from '@/payload-types'
-import { api, createFood, deleteFixturesByPrefix, signIn } from './helpers'
+import { api, createDinner, createFood, deleteFixturesByPrefix, signIn } from './helpers'
 import { CMS_URL } from './helpers/urls'
 
-// v2 Phase 3 (spec AC 10, 11): live totals and the target delta on the admin's
-// day-template screen. Runs after passkey.e2e.spec.ts (z- prefix; that suite
-// asserts exact passkey counts, so it must see the accounts first).
+// Live totals (spec AC 10, 11) and the target delta on the admin's
+// day-template screen.
 //
 // The fixture is built HERE, via the API, not in the nutrition seed: the seed is
 // the household's real eating data, and this needs a template shaped to catch a
-// specific bug (a fiber-heavy row beside a carb-heavy one). Phase 2 hit the same
-// wall and solved it the same way.
+// specific bug (a fiber-heavy row beside a carb-heavy one).
 
 const totalOf = async (page: Page, key: string): Promise<number> =>
   Number(await page.getByTestId(`total-${key}`).textContent())
 
-// Hand-computed, and the numbers are chosen so a per-row net-carb floor and an
-// aggregate floor DISAGREE:
+// Hand-computed. A per-row net-carb floor gives 81 here, and a floor on the whole
+// day gives 76: a fiber-heavy row must not offset another row's carbs.
 //   psyllium  20 cal,  5 carbs, 10 fiber, qty 1  -> net max(0, 5-10)  =  0
 //   bread    100 cal, 10 carbs,  0 fiber, qty 1  -> net              = 10
 //   bowl (combo = 2 x bread)                     -> net              = 20
 //   honey     60 cal, 17 carbs,  0 fiber, qty 1  -> net              = 17
 //   honey                                  qty 2 -> net              = 34
-// per-row floor  -> 0 + 10 + 20 + 17 + 34 = 81   <- correct
-// aggregate floor-> max(0, 86 - 10)       = 76   <- the bug
 const EXPECTED = { calories: 500, protein: 12, carbs: 86, fat: 3, fiber: 10, 'net-carbs': 81 }
-const AGGREGATE_FLOOR_BUG = 76
 
 test('v2: live day-template totals, the target delta, and the create state', async ({
   page,
@@ -40,7 +35,7 @@ test('v2: live day-template totals, the target delta, and the create state', asy
   // fails on the first `createFood` with a 400 and never reaches an assertion.
   // The teardown honors the reference guards' order, and it resets Alex's day
   // first, which is what releases the check-offs that point at these foods.
-  await deleteFixturesByPrefix(page, 'TT ', 'meal')
+  await deleteFixturesByPrefix(page, 'TT ')
 
   // --- Fixture: the four food shapes the gate needs. ---
   const psyllium = await createFood(page, {
@@ -70,10 +65,7 @@ test('v2: live day-template totals, the target delta, and the create state', asy
 
   // A dedicated dinner, so the collection's compound-unique guard on
   // (member, dinner, withGate) cannot collide with a seeded template.
-  const dinner = await api<{ doc: { id: number } }>(page, '/api/dinners', {
-    method: 'POST',
-    body: JSON.stringify({ name: 'TT Dinner (e2e)' }),
-  }).then((r) => r.doc.id)
+  const dinner = await createDinner(page, 'TT Dinner (e2e)')
 
   const template = await api<{ doc: { id: number } }>(page, '/api/meal-day-templates', {
     method: 'POST',
@@ -105,10 +97,6 @@ test('v2: live day-template totals, the target delta, and the create state', asy
     expect(await totalOf(page, key), `total ${key}`).toBe(expected)
   }
 
-  // Stated as its own assertion, because this is the whole reason the fixture is
-  // shaped this way: a fiber-heavy row must NOT offset another row's carbs.
-  expect(await totalOf(page, 'net-carbs')).not.toBe(AGGREGATE_FLOOR_BUG)
-
   // --- Array row labels name the food and apply the qty (ArrayRowMacros). ---
   // A plain row: bread at qty 1, its own macros straight through.
   await expect(
@@ -126,8 +114,7 @@ test('v2: live day-template totals, the target delta, and the create state', asy
   ).toBeVisible()
 
   // --- AC 10: the numbers move BEFORE save, on qty / add / remove. ---
-  // The qty control is now QtyWithUnits (phase 4), so it no longer renders a
-  // name="rows.0.qty" input. Locate it by the testid the component exposes.
+  // QtyWithUnits exposes a testid, not a name="rows.0.qty" input.
   const qty0 = page.getByTestId('qty-rows.0.qty')
   await qty0.fill('3')
   await qty0.blur()
@@ -225,9 +212,9 @@ test('v2: live day-template totals, the target delta, and the create state', asy
   await page.goto(`${CMS_URL}/admin/collections/meal-day-templates/create`)
   await expect(page.getByTestId('template-totals')).toBeVisible()
 
-  // Zeros, not blanks and not NaN.
+  // Zeros, not blanks and not NaN. Read as text: Number('') is 0 too.
   for (const key of ['calories', 'protein', 'carbs', 'fat', 'fiber', 'net-carbs']) {
-    expect(await totalOf(page, key), `new template ${key}`).toBe(0)
+    await expect(page.getByTestId(`total-${key}`), `new template ${key}`).toHaveText('0')
   }
   // No member picked: no delta section at all, rather than a delta against
   // undefined.
@@ -238,16 +225,14 @@ test('v2: live day-template totals, the target delta, and the create state', asy
   await expect(page.getByTestId('qty-rows.0.qty')).toBeVisible()
   await page.getByTestId('qty-rows.0.qty').fill('3')
   await page.getByTestId('qty-rows.0.qty').blur()
-  expect(await totalOf(page, 'calories')).toBe(0)
-  expect(await totalOf(page, 'net-carbs')).toBe(0)
+  await expect(page.getByTestId('total-calories')).toHaveText('0')
+  await expect(page.getByTestId('total-net-carbs')).toHaveText('0')
   await expect(page.getByTestId('template-totals-error')).toHaveCount(0)
 
   // --- A dead per-unit fetch must STAY dead, even when the other fetch
-  //     succeeds. The panel used to share one `failed` flag between its two
-  //     fetches, so switching member (which AC 11 invites) let the users fetch
-  //     resolve, clear the error, and repaint the panel as zeros with a
-  //     confident delta of 0 - target. Confident wrong numbers on the one screen
-  //     this panel exists to make trustworthy. ---
+  //     succeeds. Each fetch owns its own error, so a users fetch that resolves
+  //     on a member switch (AC 11) must not clear a per-unit failure and repaint
+  //     the panel as zeros with a confident delta of 0 - target. ---
   await page.route('**/api/daily/per-unit**', (route) => route.abort())
   await page.goto(`${CMS_URL}/admin/collections/meal-day-templates/${template}`)
 
@@ -256,9 +241,20 @@ test('v2: live day-template totals, the target delta, and the create state', asy
   await expect(page.getByTestId('total-calories')).toHaveCount(0)
   await expect(page.getByTestId('template-delta')).toHaveCount(0)
 
-  // The users fetch now succeeds on a member switch. The error must survive it.
+  // The users fetch now succeeds on a member switch. The error must survive it,
+  // so wait for Sam's answer to arrive and for the page to paint what it did.
+  const samAnswer = page.waitForResponse((res) => {
+    const url = new URL(res.url())
+    return isTargetsFetch(url) && url.pathname === `/api/users/${samId}`
+  })
   await page.locator('#field-member .rs__control').click()
   await page.locator('.rs__option').filter({ hasText: 'Sam' }).first().click()
+  const answered = await samAnswer
+  expect(answered.status()).toBe(200)
+  await answered.finished()
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  )
 
   await expect(page.getByTestId('template-totals-error')).toBeVisible()
   await expect(page.getByTestId('total-calories')).toHaveCount(0)
@@ -308,3 +304,177 @@ test('v2: live day-template totals, the target delta, and the create state', asy
   await page.unroute('**/api/daily/per-unit**')
 })
 
+
+test('targets that cannot load stop the totals on their own, for that member only', async ({
+  page,
+}) => {
+  await signIn(page, 'alex@example.com')
+  await page.goto(`${CMS_URL}/admin`)
+  await deleteFixturesByPrefix(page, 'TF1 ')
+  const bread = await createFood(page, {
+    name: 'TF1 Bread (e2e)',
+    macros: { calories: 100, protein: 4, carbs: 10, fat: 1, fiber: 0 },
+  })
+  const users = await api<{ docs: Pick<User, 'id' | 'name' | 'macroTargets'>[] }>(
+    page,
+    '/api/users?depth=0&limit=10',
+  )
+  const alex = users.docs.find((u) => u.name === 'Alex')!
+  const sam = users.docs.find((u) => u.name === 'Sam')!
+  const dinner = await api<{ doc: { id: number } }>(page, '/api/dinners', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'TF1 Dinner (e2e)' }),
+  }).then((r) => r.doc.id)
+  const template = await api<{ doc: { id: number } }>(page, '/api/meal-day-templates', {
+    method: 'POST',
+    body: JSON.stringify({
+      member: alex.id,
+      dinner,
+      withGate: false,
+      rows: [{ mealSlot: '1', food: bread, qty: 2 }],
+    }),
+  }).then((r) => r.doc.id)
+
+  // Only Alex's targets are down. The macros answer throughout.
+  await page.route(
+    (url) => url.pathname === `/api/users/${alex.id}` && url.searchParams.get('depth') === '0',
+    (route) => route.fulfill({ status: 500, body: 'down' }),
+  )
+  await page.goto(`${CMS_URL}/admin/collections/meal-day-templates/${template}`)
+  await expect(page.getByTestId('template-totals-error')).toBeVisible()
+  await expect(page.getByTestId('total-calories')).toHaveCount(0)
+
+  await page.locator('#field-member .rs__control').click()
+  await page.locator('.rs__option').filter({ hasText: 'Sam' }).first().click()
+  await expect(page.getByTestId('total-calories')).toHaveText('200')
+  await expect(page.getByTestId('delta-calories')).toHaveText(
+    String(200 - sam.macroTargets!.calories!),
+  )
+  await expect(page.getByTestId('template-totals-error')).toHaveCount(0)
+})
+
+test('a row quantity waits for its food weight, opens each food in its own unit, and is no value when emptied', async ({
+  page,
+}) => {
+  await signIn(page, 'alex@example.com')
+  await page.goto(`${CMS_URL}/admin`)
+  await deleteFixturesByPrefix(page, 'TQ1 ')
+  const macros = { calories: 100, protein: 4, carbs: 10, fat: 1, fiber: 0 }
+  const bread = await createFood(page, { name: 'TQ1 Bread (e2e)', gramsPerServing: 48, macros })
+  await createFood(page, { name: 'TQ1 Raisins (e2e)', gramsPerServing: 20, macros })
+  const users = await api<{ docs: { id: number; name: string }[] }>(
+    page,
+    '/api/users?depth=0&limit=10',
+  )
+  const dinner = await api<{ doc: { id: number } }>(page, '/api/dinners', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'TQ1 Dinner (e2e)' }),
+  }).then((r) => r.doc.id)
+  const template = await api<{ doc: { id: number } }>(page, '/api/meal-day-templates', {
+    method: 'POST',
+    body: JSON.stringify({
+      member: users.docs.find((u) => u.name === 'Alex')!.id,
+      dinner,
+      withGate: false,
+      rows: [{ mealSlot: '1', food: bread, qty: 1 }],
+    }),
+  }).then((r) => r.doc.id)
+  const storedQtys = () =>
+    api<{ rows: { qty: number }[] }>(page, `/api/meal-day-templates/${template}?depth=0`).then(
+      (doc) => doc.rows.map((row) => row.qty),
+    )
+
+  // Every food weight waits here until the test lets it through.
+  let release = () => {}
+  let held = Promise.resolve()
+  const hold = () => {
+    held = new Promise((resolve) => (release = resolve))
+  }
+  await page.route(
+    (url) => /^\/api\/foods\/\d+$/.test(url.pathname) && url.searchParams.get('depth') === '0',
+    async (route) => {
+      await held
+      await route.continue()
+    },
+  )
+  const box = page.getByTestId('qty-rows.0.qty')
+  const unit = page.getByTestId('qty-unit-rows.0.qty')
+
+  hold()
+  await page.goto(`${CMS_URL}/admin/collections/meal-day-templates/${template}`)
+  await expect(box).toBeDisabled()
+  await expect(unit).toHaveCount(0)
+  release()
+  await expect(box).toBeEnabled()
+  await expect(box).toHaveValue('48')
+  await expect(unit).toHaveValue('g')
+
+  // Ounces were picked for the bread. The raisins open in grams, at 20 g a serving.
+  await unit.selectOption('oz')
+  hold()
+  await page.locator('#field-rows__0__food .rs__control').click()
+  await page.keyboard.type('TQ1 Raisins')
+  await page.locator('.rs__option').filter({ hasText: 'TQ1 Raisins (e2e)' }).first().click()
+  await expect(box).toBeDisabled()
+  release()
+  await expect(box).toBeEnabled()
+  await expect(unit).toHaveValue('g')
+  await box.fill('30')
+  await box.blur()
+  await page.locator('#action-save').click()
+  await expect.poll(storedQtys).toEqual([1.5])
+
+  // A new row whose amount was typed and then cleared has none, so it cannot be
+  // saved.
+  await page.locator('#field-rows .array-field__add-row').click()
+  await page.locator('#field-rows__1__mealSlot .rs__control').click()
+  await page.locator('.rs__option').filter({ hasText: 'Meal 2' }).click()
+  await page.locator('#field-rows__1__food .rs__control').click()
+  await page.keyboard.type('TQ1 Bread')
+  await page.locator('.rs__option').filter({ hasText: 'TQ1 Bread (e2e)' }).first().click()
+  const newBox = page.getByTestId('qty-rows.1.qty')
+  await expect(page.getByTestId('qty-unit-rows.1.qty')).toHaveValue('g')
+  await newBox.fill('96')
+  await newBox.fill('')
+  await newBox.blur()
+  await expect(newBox).toHaveValue('')
+  await page.locator('#action-save').click()
+  await expect(page.locator('.payload-toast-container')).toContainText(/invalid.*Qty/i)
+  expect(await storedQtys()).toEqual([1.5])
+})
+
+test('clearing the amount on a saved row stops the save, and the row keeps its stored amount', async ({
+  page,
+}) => {
+  await signIn(page, 'alex@example.com')
+  await page.goto(`${CMS_URL}/admin`)
+  await deleteFixturesByPrefix(page, 'TQ2 ')
+  const food = await createFood(page, {
+    name: 'TQ2 Food (e2e)',
+    macros: { calories: 100, protein: 4, carbs: 10, fat: 1, fiber: 0 },
+  })
+  const users = await api<{ docs: User[] }>(page, '/api/users?depth=0&limit=10')
+  const { doc } = await api<{ doc: { id: number } }>(page, '/api/meal-day-templates', {
+    method: 'POST',
+    body: JSON.stringify({
+      member: users.docs.find((u) => u.name === 'Alex')!.id,
+      dinner: await createDinner(page, 'TQ2 Dinner (e2e)'),
+      withGate: false,
+      rows: [{ mealSlot: '1', food, qty: 2 }],
+    }),
+  })
+
+  await page.goto(`${CMS_URL}/admin/collections/meal-day-templates/${doc.id}`)
+  const box = page.getByTestId('qty-rows.0.qty')
+  await expect(box).toHaveValue('2')
+  await box.fill('')
+  await box.blur()
+  await page.locator('#action-save').click()
+  await expect(page.locator('.payload-toast-container')).toContainText(/invalid.*Qty/i)
+  await expect(box).toHaveValue('')
+  const stored = await api<{ rows: { qty: number }[] }>(
+    page,
+    `/api/meal-day-templates/${doc.id}?depth=0`,
+  )
+  expect(stored.rows.map((row) => row.qty)).toEqual([2])
+})

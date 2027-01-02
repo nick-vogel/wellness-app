@@ -1,8 +1,6 @@
-// Parsing a serving weight out of a food NAME (v2 phase 4, D3).
-//
-// Pure and separate from the script that uses it, so the regex - the part that
-// can silently write a WRONG number to 46 production rows - is unit-testable on
-// its own, against the real names.
+// Parsing a serving weight out of a food NAME. Separate from the script that uses
+// it, so the regex is unit-tested against the real names: a wrong match silently
+// writes a wrong weight.
 //
 // Why the name and not `unitNote`: `unitNote` is written nowhere and is null for
 // every food, so there is nothing in it to parse. The weights are in the names:

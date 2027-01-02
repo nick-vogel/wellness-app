@@ -188,6 +188,32 @@ describe('a history entry becomes the prefill the confirm form already takes', (
   })
 })
 
+describe('a product found without a name is still a hit', () => {
+  it('keeps its reading, its macros and its serving weight', async () => {
+    // Open Food Facts has products nobody has named. Reading one back as a miss
+    // dropped "contains gluten" from the history and saved the food as unknown.
+    const row = await recordScan({
+      barcode: '7100000000007',
+      productName: null,
+      readings: {
+        gluten: { status: 'contains', source: 'tags', matched: [] },
+        dairy: { status: 'unknown', source: 'none', matched: [] },
+      },
+      macros: { calories: 210, protein: 5, gramsPerServing: 60, servingFromLabel: true },
+    })
+
+    const { prefill, barcode, reason } = recordedScan(
+      await payload.findByID({ collection: 'scans', id: row.id, depth: 0 }),
+    )
+    expect(reason).toBeNull()
+    expect(barcode).toBe('7100000000007')
+    expect(prefill?.name).toBe('')
+    expect(prefill?.macros.calories).toBe(210)
+    expect(prefill?.gramsPerServing).toBe(60)
+    expect(allergensForFood(prefill)).toEqual({ gluten: 'contains', dairy: 'unknown' })
+  })
+})
+
 describe('a miss carries no claim out of the history', () => {
   it('yields no prefill, so the form opens empty and the food claims nothing', async () => {
     // "We looked this up and it is not there" is worth recording and worth

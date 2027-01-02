@@ -5,15 +5,17 @@ import {
   initTransaction,
   killTransaction,
   Payload,
-  type PayloadRequest,
 } from 'payload'
 import config from '@/payload.config'
 
-import { describe, it, beforeAll, afterAll, expect } from 'vitest'
+import { describe, it, beforeAll, expect } from 'vitest'
 import type { Dinner, Food, User } from '@/payload-types'
 
-import { dailyEndpoints, lockMemberDayRow } from '@/endpoints/daily'
-import { todayInHousehold } from '@/lib/day'
+import { lockMemberDayRow } from '@/endpoints/daily'
+import { lockRow } from '@/lib/lockRow'
+import { rowsToday, today } from './helpers/daily'
+import { callEndpoint } from './helpers/endpoint'
+import { doneOrQueued } from './helpers/overlap'
 
 // Spec AC 10 (per-member days): regeneration serializes on a FOR UPDATE of
 // the CALLER's OWN member-day row. The only concurrent writer of that row is
@@ -24,47 +26,21 @@ import { todayInHousehold } from '@/lib/day'
 //      double-insert and trip the check-off identity index, 500ing one GET).
 //   2. A held lock blocks a second regeneration until commit; the blocked
 //      GET then re-checks staleness under the lock and skips (no row churn).
-//
-// This suite runs last (z- prefix is vestigial; the sequencer sorts by
-// duration) and cleans up its own member-days.
 
 let payload: Payload
 let alex: User
 let dinner: Dinner
 let eggs: Food
 
-const today = () => todayInHousehold('America/New_York')
+const getState = (user: User) =>
+  callEndpoint<{ rows: { id: number }[]; myDay: { loggedComplete: boolean } }>(
+    '/daily/state',
+    'get',
+    user,
+  )
 
-const stateEndpoint = () => {
-  const found = dailyEndpoints.find((e) => e.path === '/daily/state' && e.method === 'get')
-  if (!found) throw new Error('no state endpoint')
-  return found
-}
-
-const answersEndpoint = () => {
-  const found = dailyEndpoints.find((e) => e.path === '/daily/answers' && e.method === 'post')
-  if (!found) throw new Error('no answers endpoint')
-  return found
-}
-
-const makeReq = async (user: User, body?: unknown): Promise<PayloadRequest> => {
-  const req = (await createLocalReq({ user }, payload)) as PayloadRequest
-  ;(req as { query?: unknown }).query = {}
-  ;(req as { json?: () => Promise<unknown> }).json = async () => body ?? {}
-  return req
-}
-
-const rowsInDb = async (member: User) =>
-  (
-    await payload.find({
-      collection: 'check-offs',
-      where: {
-        and: [{ member: { equals: member.id } }, { date: { equals: today() } }],
-      },
-      depth: 0,
-      limit: 100,
-    })
-  ).docs
+const postAnswers = (user: User, body: unknown) =>
+  callEndpoint('/daily/answers', 'post', user, body)
 
 const myDayInDb = async (member: User) =>
   (
@@ -104,46 +80,28 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
     })
   })
 
-  afterAll(async () => {
-    await payload.delete({
-      collection: 'check-offs',
-      where: { member: { equals: alex.id } },
-    })
-    await payload.delete({
-      collection: 'member-days',
-      where: { member: { equals: alex.id } },
-    })
-  })
-
   it('two concurrent first GETs: both 200, one generated set, no duplicates', async () => {
     // Answer without generating (POST never generates).
-    const answersRes = await answersEndpoint().handler(
-      await makeReq(alex, { dinner: dinner.id }),
-    )
+    const answersRes = await postAnswers(alex, { dinner: dinner.id })
     expect(answersRes.status).toBe(200)
-    expect(await rowsInDb(alex)).toHaveLength(0)
+    expect(await rowsToday(alex)).toHaveLength(0)
 
     // Both GETs see the stale (never-generated) stamp and race to
     // regenerate. The row lock serializes them; the loser re-checks under
     // the lock and skips. Without the lock, both would insert and the
     // second would trip the (member, date, mealSlot, food) unique index.
-    const [a, b] = await Promise.all([
-      stateEndpoint().handler(await makeReq(alex)),
-      stateEndpoint().handler(await makeReq(alex)),
-    ])
+    const [a, b] = await Promise.all([getState(alex), getState(alex)])
     expect(a.status).toBe(200)
     expect(b.status).toBe(200)
 
-    const rows = await rowsInDb(alex)
+    const rows = await rowsToday(alex)
     expect(rows).toHaveLength(2)
     const identities = rows.map((r) => `${r.mealSlot}::${String(r.food)}`)
     expect(new Set(identities).size).toBe(2)
     expect((await myDayInDb(alex))?.generatedFor?.generated).toBe(true)
 
     // Both responses served the same generated set.
-    const bodyA = (await a.json()) as { rows: { id: number }[] }
-    const bodyB = (await b.json()) as { rows: { id: number }[] }
-    expect(bodyA.rows.map((r) => r.id).sort()).toEqual(bodyB.rows.map((r) => r.id).sort())
+    expect(a.body.rows.map((r) => r.id).sort()).toEqual(b.body.rows.map((r) => r.id).sort())
   })
 
   it('a held row lock blocks a second regeneration; it skips after commit', async () => {
@@ -160,21 +118,22 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
         setMemberDayStamp: { dinner: null, gateAnswer: null, generated: false },
       },
     })
-    const rowsBefore = await rowsInDb(alex)
+    const rowsBefore = await rowsToday(alex)
 
     // T1: regeneration-shaped transaction - take the caller's own row lock,
-    // write a FRESH stamp, hold the transaction open. The finally rolls T1
-    // back if an assertion fails mid-flight (killTransaction is a no-op
-    // post-commit) so cleanup never stalls behind this test's lock.
-    const req1 = (await createLocalReq({ user: alex }, payload)) as PayloadRequest
+    // write a FRESH stamp and mark the day done, hold the transaction open.
+    // The finally rolls T1 back if an assertion fails mid-flight
+    // (killTransaction is a no-op post-commit) so cleanup never stalls behind
+    // this test's lock.
+    const req1 = await createLocalReq({ user: alex }, payload)
     await initTransaction(req1)
-    let res: Response
+    let res: Awaited<ReturnType<typeof getState>>
     try {
       await lockMemberDayRow(req1, day!.id)
       await payload.update({
         collection: 'member-days',
         id: day!.id,
-        data: {},
+        data: { loggedComplete: true },
         depth: 0,
         req: req1,
         overrideAccess: false,
@@ -186,23 +145,8 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
       // T2: a state GET from the same member (second device). It sees the
       // stale pre-commit stamp, enters regeneration, and must BLOCK on the
       // row lock rather than proceed.
-      // Promise.resolve: the handler type is Response | Promise<Response>, and
-      // the race bookkeeping below needs the promise shape either way.
-      const race = Promise.resolve(stateEndpoint().handler(await makeReq(alex)))
-      let raceSettled = false
-      // Both callbacks: a rejection during the wait window must mark the
-      // race settled (and fail the assertion) rather than surface as an
-      // unhandled rejection on this derived promise.
-      void race.then(
-        () => {
-          raceSettled = true
-        },
-        () => {
-          raceSettled = true
-        },
-      )
-      await new Promise((resolve) => setTimeout(resolve, 300))
-      expect(raceSettled).toBe(false) // still blocked on the lock
+      const race = getState(alex)
+      expect(await doneOrQueued(payload, race)).toBe(false) // waits for the lock
 
       await commitTransaction(req1) // stamp is now durable
       res = await race
@@ -210,10 +154,12 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
       await killTransaction(req1)
     }
     expect(res.status).toBe(200)
+    // T2 read the day before T1 committed, and answers with the day after it.
+    expect(res.body.myDay.loggedComplete).toBe(true)
 
     // T2 re-checked staleness under the lock, found the fresh stamp, and
     // regenerated nothing: the same row ids survive.
-    const rowsAfter = await rowsInDb(alex)
+    const rowsAfter = await rowsToday(alex)
     expect(rowsAfter.map((r) => r.id).sort()).toEqual(rowsBefore.map((r) => r.id).sort())
     expect((await myDayInDb(alex))?.generatedFor?.generated).toBe(true)
   })
@@ -241,9 +187,9 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
 
     // T1: regeneration-shaped transaction - lock the row, write the FRESH
     // stamp, hold the transaction open.
-    const req1 = (await createLocalReq({ user: alex }, payload)) as PayloadRequest
+    const req1 = await createLocalReq({ user: alex }, payload)
     await initTransaction(req1)
-    let res: Response
+    let res: { status: number }
     try {
       await lockMemberDayRow(req1, day!.id)
       await payload.update({
@@ -261,24 +207,8 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
       // T2: the caller's other device re-taps the SAME dinner while T1
       // holds the lock. The locked answers path must block and only read
       // originalDoc after T1 commits.
-      // Promise.resolve: same handler-type reason as the state race above.
-      const race = Promise.resolve(
-        answersEndpoint().handler(await makeReq(alex, { dinner: dinner.id })),
-      )
-      let raceSettled = false
-      // Both callbacks: a rejection during the wait window must mark the
-      // race settled (and fail the assertion) rather than surface as an
-      // unhandled rejection on this derived promise.
-      void race.then(
-        () => {
-          raceSettled = true
-        },
-        () => {
-          raceSettled = true
-        },
-      )
-      await new Promise((resolve) => setTimeout(resolve, 300))
-      expect(raceSettled).toBe(false) // still blocked on the lock
+      const race = postAnswers(alex, { dinner: dinner.id })
+      expect(await doneOrQueued(payload, race)).toBe(false) // waits for the lock
 
       await commitTransaction(req1) // stamp is now durable
       res = await race
@@ -301,13 +231,13 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
       data: { name: 'Conc Racer', email: 'conc-racer@example.com' },
     })
     const results = await Promise.allSettled([
-      answersEndpoint().handler(await makeReq(racer, { dinner: dinner.id })),
-      answersEndpoint().handler(await makeReq(racer, { dinner: dinner.id })),
+      postAnswers(racer, { dinner: dinner.id }),
+      postAnswers(racer, { dinner: dinner.id }),
     ])
     // At least one wins outright; the loser either errored on the unique
     // index (create race) or serialized into the update path - both fine.
     const fulfilled = results.filter(
-      (r): r is PromiseFulfilledResult<Response> => r.status === 'fulfilled',
+      (r): r is PromiseFulfilledResult<{ status: number; body: unknown }> => r.status === 'fulfilled',
     )
     expect(fulfilled.length).toBeGreaterThanOrEqual(1)
     expect(fulfilled.some((r) => r.value.status === 200)).toBe(true)
@@ -322,8 +252,94 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
       limit: 10,
     })
     expect(days.docs).toHaveLength(1)
+  })
 
-    await payload.delete({ collection: 'member-days', where: { member: { equals: racer.id } } })
+  // READ COMMITTED hides an uncommitted day row from the dinner's delete check,
+  // and the foreign key then blanks the dinner on that day (wellness#132).
+  it('a dinner delete waits for an in-flight day that picks it, then refuses', async () => {
+    const picked = await payload.create({ collection: 'dinners', data: { name: 'Conc Picked' } })
+    const day = (await myDayInDb(alex))!
+
+    const dayReq = await createLocalReq({ user: alex }, payload)
+    await initTransaction(dayReq)
+    try {
+      await lockMemberDayRow(dayReq, day.id)
+      await payload.update({
+        collection: 'member-days',
+        id: day.id,
+        data: { dinner: picked.id },
+        req: dayReq,
+        overrideAccess: false,
+      })
+
+      const deletion = payload
+        .delete({ collection: 'dinners', id: picked.id, user: alex, overrideAccess: false })
+        .then(
+          () => 'deleted',
+          (error: { status?: number }) => error.status,
+        )
+      expect(await doneOrQueued(payload, deletion)).toBe(false)
+
+      // The day transaction writes again while the delete waits on it, as
+      // regeneration does for its stamp: a circular wait would abort one side.
+      await payload.update({
+        collection: 'member-days',
+        id: day.id,
+        data: {},
+        req: dayReq,
+        overrideAccess: false,
+        context: {
+          setMemberDayStamp: { dinner: picked.id, gateAnswer: null, generated: true },
+        },
+      })
+      await commitTransaction(dayReq)
+
+      expect(await deletion).toBe(400)
+    } finally {
+      await killTransaction(dayReq)
+    }
+    const stored = await myDayInDb(alex)
+    expect(stored?.dinner).toBe(picked.id)
+    expect(stored?.generatedFor?.dinner).toBe(picked.id)
+  })
+
+  it('a dinner delete that locks first finishes while a pick of that dinner waits, and the day keeps its dinner', async () => {
+    const doomed = await payload.create({ collection: 'dinners', data: { name: 'Conc Doomed' } })
+    const before = (await myDayInDb(alex))!.dinner
+
+    const deleteReq = await createLocalReq({ user: alex }, payload)
+    await initTransaction(deleteReq)
+    try {
+      await lockRow(deleteReq, 'dinners', doomed.id)
+
+      // The pick holds its member-day lock while it waits for the dinner.
+      const pick = postAnswers(alex, { dinner: doomed.id }).then(
+        () => 'picked',
+        () => 'refused',
+      )
+      expect(await doneOrQueued(payload, pick)).toBe(false)
+
+      await payload.delete({
+        collection: 'dinners',
+        id: doomed.id,
+        req: deleteReq,
+        overrideAccess: false,
+      })
+      await commitTransaction(deleteReq)
+
+      expect(await pick).toBe('refused')
+    } finally {
+      await killTransaction(deleteReq)
+    }
+    expect((await myDayInDb(alex))?.dinner).toBe(before)
+  })
+
+  it('a dinner delete without a transaction is refused, because it cannot lock', async () => {
+    const kept = await payload.create({ collection: 'dinners', data: { name: 'Conc Kept' } })
+    await expect(
+      payload.delete({ collection: 'dinners', id: kept.id, disableTransaction: true }),
+    ).rejects.toThrow('no transaction session')
+    expect((await payload.findByID({ collection: 'dinners', id: kept.id })).id).toBe(kept.id)
   })
 
   // v2 AC 6: two simultaneous adds of the SAME food must not double-count and
@@ -337,21 +353,15 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
       collection: 'users',
       data: { name: 'Add Racer', email: 'add-racer@example.com' },
     })
-    const addEndpoint = () => {
-      const found = dailyEndpoints.find((e) => e.path === '/daily/add' && e.method === 'post')
-      if (!found) throw new Error('no /daily/add endpoint')
-      return found
-    }
-
-    const body = { mealSlot: '5', foodId: eggs.id, qty: 1 }
+    const body = { mealSlot: '5', foodId: eggs.id, amount: 1, unit: 'servings' }
     const results = await Promise.allSettled([
-      addEndpoint().handler(await makeReq(racer, body)),
-      addEndpoint().handler(await makeReq(racer, body)),
+      callEndpoint('/daily/add', 'post', racer, body),
+      callEndpoint('/daily/add', 'post', racer, body),
     ])
 
     // Neither caller sees an error: the DB serialized them.
     const fulfilled = results.filter(
-      (r): r is PromiseFulfilledResult<Response> => r.status === 'fulfilled',
+      (r): r is PromiseFulfilledResult<{ status: number; body: unknown }> => r.status === 'fulfilled',
     )
     expect(fulfilled).toHaveLength(2)
     for (const r of fulfilled) expect(r.value.status).toBe(200)
@@ -367,7 +377,5 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
     // Exactly one row, carrying BOTH adds.
     expect(rows.docs).toHaveLength(1)
     expect(rows.docs[0]!.qty).toBe(2)
-
-    await payload.delete({ collection: 'check-offs', where: { member: { equals: racer.id } } })
   })
 })
