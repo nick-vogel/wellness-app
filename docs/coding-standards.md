@@ -39,6 +39,19 @@ Delete on sight:
 - A test kept alive with a mock so specific that it asserts the implementation rather than the rule.
   Rewrite it against the returned value, or delete it.
 
+**A duplicate goes only when no wrong code passes the tests that stay.** For every test, table row
+and assertion you remove, look for an answer that it rejects and all the others accept. Two places
+hide one:
+
+- The tests that stay share a value. List every value they have in common, the ones inside their
+  helpers and constants included, and hard-code each in the code in turn. Code that works for that
+  value alone passes them all.
+- The assertion you remove is the stricter one. It looks at the value itself, and the others only at
+  what the value does.
+
+Write that wrong code and run the tests that stay. When they are green, the test was the only guard of
+its rule: keep it, or move its assertion into a test that stays.
+
 **A reviewer who cannot name the rule a test defends should call for its deletion.** The burden is on
 the test to justify itself.
 
