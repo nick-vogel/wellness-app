@@ -73,6 +73,7 @@ What the code can't know, the site's server is told: `PAYLOAD_URL`, `PUBLIC_SITE
   - **The specs are ORDER-INDEPENDENT.** Any single spec file, and any single `-g` test, is a valid check on its own. Each spec provisions the state it asserts on and deletes only what it created. If you add a spec, follow the four rules in `docs/e2e-contract.md`.
   - It needs Postgres on `localhost:5433`. `pnpm test:e2e` also needs ports 3000 and 3001 free.
   - **`pnpm test:e2e:full` is the whole suite, in four Playwright runs at once** (`apps/cms/scripts/e2e-parts.mjs`). Each run takes free ports and a database of its own, so it needs no lane values and no lock. On a busy machine use `--parts=2`. For one spec or one `-g` test, use `pnpm test:e2e <file>`.
+- **To see how a page of the site behaves, render it: write a throwaway spec in `apps/cms/tests/page/<name>.page.spec.tsx` and run `pnpm --dir apps/cms exec vitest run --root tests/page`.** The config is in that folder. `openPage` beside it opens any route for a signed-in member, in jsdom with the site's own React and router, and the spec plays the cms by stubbing `fetch`. It needs no Docker. Remove the spec when you have your answer: a page's lasting tests are the browser ones, and CI runs neither.
 - Invite-only auth. No open signup path, ever.
 - No em-dashes in any UI copy or seed text.
 - The site NEVER defines `src/routes/api.*` routes (they collide with the proxy's `/api` -> cms path routing in prod). If the site ever needs its own server routes, name them `site-api.*`.

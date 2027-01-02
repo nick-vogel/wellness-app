@@ -54,8 +54,8 @@ way the suite is allowed to grow.
 
 **A test states its own limits.** Where the suite that CI runs cannot observe the real behaviour, say
 so in the file rather than letting a weaker assertion read as proof. Two things are outside it here.
-Both vitest configs in `apps/cms` set `environment: 'node'` (`vitest.unit.config.mts`,
-`vitest.config.mts`), so no unit or integration test renders a component in a browser-like DOM. And
+The unit and integration configs in `apps/cms` set `environment: 'node'` (`vitest.unit.config.mts`,
+`vitest.config.mts`), so neither kind of test renders a component in a browser-like DOM. And
 the Playwright e2e suite is a **local gate that CI does not run**, so a green pull request never
 proves a browser-level claim. A test touching either states what it does not cover and names the
 human step that does: `pnpm test:e2e` in `apps/cms`, run here before the pull request opens.
