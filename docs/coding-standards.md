@@ -85,3 +85,12 @@ diff under review stays about one thing.
 
 **A reviewer names the cleanups the change walked past**, and a walked-past cleanup is a finding like
 any other.
+
+## 4. A message says what happened
+
+**A write and the reload after it fail apart.** Once the server has answered the write, it is done, and
+nothing later in the handler may say or suggest that it failed. Give the reload a `catch` of its own,
+and show its error where the list shows its own errors, not on the row or the box the write came from.
+A single `try` around both is the usual fault: a workout is stored, the reload fails, and the form
+says "Something went wrong." Split it in every handler the change touches, the one that was already
+there included.
