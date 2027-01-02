@@ -49,6 +49,15 @@ What the code can't know, the site's server is told: `PAYLOAD_URL`, `PUBLIC_SITE
 - A migration starts only after its encrypted backup is confirmed.
 - Every migration is expand/contract: the new schema serves the old code until the deploy is done.
 
+## Shell
+
+Commands run in zsh on macOS, and the shell keeps its folder from one call to the next.
+
+- **Stay in the repo root.** Read a file by its path from there (`cat apps/cms/src/lib/day.ts`), run a script with `pnpm --dir apps/cms test:unit`, and put anything else in a subshell: `(cd apps/cms && npx eslint src/lib/day.ts)`. A bare `cd apps/cms` is still in force in the next call, where the same `cd` fails.
+- **Brace a variable before a colon:** `git show "${sha}:apps/cms/package.json"`. In `$sha:apps`, zsh reads `:a` as "make absolute", and git is asked for a path that is not there.
+- **A time limit is the Bash tool's `timeout` with `run_in_background: true`,** one command to a call. At the limit the command stops, and so does what it started. Without `run_in_background` it moves to the background and runs on. macOS has no `timeout` command.
+- **Keep temporary files in one folder, named for the work, and remove that folder:** `rm -rf "$TMPDIR/weight-check"`. Other sessions share `$TMPDIR`. Claude Code refuses the whole command, the work in front of the `rm` included, when a variable is followed by braces or a star (`"$TMPDIR"/{a,b}.log`) or the path comes from `$(...)`.
+
 ## iOS app (`apps/ios`)
 
 - **The Xcode project is hand-written.** `project.pbxproj` uses folders synchronized with the file system (objectVersion 77), so a new `.swift` file in `WellnessSync/` or `WellnessSyncTests/` joins its target with no project edit. `xcodegen` and `tuist` are not used. Do not add them.
