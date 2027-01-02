@@ -118,20 +118,6 @@ const TOTALS_MODE_KEY = 'wellness.totalsMode'
 
 type DinnerOption = { id: number; name: string }
 
-// A /daily/per-unit entry: one unit's macros plus the food's name. Cached at
-// module scope for the page's lifetime - macro edits are rare, and a stale
-// per-serving line in the picker is tolerable where a missing one just renders
-// nothing (never zeros).
-type PerUnitEntry = {
-  calories: number
-  protein: number
-  carbs: number
-  fat: number
-  fiber: number
-  name: string
-}
-const perUnitCache = new Map<string, PerUnitEntry>()
-
 // Mirrors MEAL_SLOT_OPTIONS on the cms side (the check-offs enum).
 const MEAL_SLOTS = ['1', '2', '3', '4', '5', '6']
 
@@ -1530,27 +1516,6 @@ function AddPicker({
   mealSlot: string
   onMealSlotChange: (slot: string) => void
 }) {
-  // Per-serving macros for the list rows, so "what fits what's left" is
-  // judgeable while browsing (Asana 1216558338669374, deliberately WITHOUT any
-  // ranking: the human judges fit). One batched fetch for whatever the cache
-  // is missing; a food the fetch cannot resolve simply shows no macro line.
-  const [perUnit, setPerUnit] = useState<Map<string, PerUnitEntry>>(() => new Map(perUnitCache))
-  useEffect(() => {
-    const missing = (foods ?? []).filter((f) => !perUnitCache.has(String(f.id))).map((f) => f.id)
-    if (missing.length === 0) return
-    let cancelled = false
-    void api(`/daily/per-unit?ids=${missing.join(',')}`)
-      .then((res) => (res.ok ? (res.json() as Promise<Record<string, PerUnitEntry>>) : null))
-      .then((json) => {
-        if (!json) return
-        for (const [id, entry] of Object.entries(json)) perUnitCache.set(id, entry)
-        if (!cancelled) setPerUnit(new Map(perUnitCache))
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [foods])
   // Loaded each time the dialog opens, so a quick entry removed or edited since
   // the last open is already gone or changed here.
   const [recents, setRecents] = useState<QuickEntryPair[]>([])
@@ -1666,8 +1631,12 @@ function AddPicker({
       foodsError={foodsError}
       busy={busy}
       error={error}
+      // Per-serving macros, so "what fits what's left" is judgeable while
+      // browsing (Asana 1216558338669374, deliberately WITHOUT any ranking: the
+      // human judges fit). A food that came without them shows no macro line,
+      // never zeros.
       rowDetail={(food) => {
-        const entry = perUnit.get(String(food.id))
+        const entry = food.perUnit
         if (!entry) return null
         return (
           <span className="block text-xs font-normal text-neutral-500">

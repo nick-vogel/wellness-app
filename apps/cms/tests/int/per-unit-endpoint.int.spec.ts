@@ -2,9 +2,11 @@ import { getPayload, Payload } from 'payload'
 import config from '@/payload.config'
 
 import { describe, it, beforeAll, expect } from 'vitest'
+import { createSessionCookie } from '@/lib/auth/sessions'
 import type { Food, User } from '@/payload-types'
 
 import { callEndpoint } from './helpers/endpoint'
+import { cookiePair, restCall } from './helpers/rest'
 
 // v2 AC 10: GET /daily/per-unit?ids=1,2,3. Batch per-unit macros so the admin's
 // day-template totals panel can resolve a row's food WITHOUT re-implementing
@@ -69,8 +71,8 @@ describe('GET /daily/per-unit (v2 AC 10)', () => {
     expect(status).toBe(200)
 
     // The plain food: its own macros, straight through - plus the name, which
-    // label consumers (admin row labels, the add picker) read off this same
-    // response instead of fetching the food again.
+    // the admin's row labels read off this same response instead of fetching
+    // the food again.
     expect(body[String(oats.id)]).toMatchObject({
       calories: 180,
       protein: 6,
@@ -126,5 +128,78 @@ describe('GET /daily/per-unit (v2 AC 10)', () => {
     const allGarbage = await getPerUnit(alex, 'abc,../../etc/passwd')
     expect(allGarbage.status).toBe(200)
     expect(allGarbage.body).toEqual({})
+  })
+})
+
+// wellness#262: the site's "Add an item" list takes each food's figures from
+// the list itself, so they must be the ones this endpoint gives.
+describe("perUnit on the site's food list", () => {
+  const MACROS = { calories: 100, protein: 10, carbs: 20, fat: 5, fiber: 4 }
+  const plain = (name: string, macros = MACROS) =>
+    payload.create({ collection: 'foods', data: { name, macros } })
+
+  const listed = async ({ id }: Food, select = '') => {
+    const cookie = cookiePair(await createSessionCookie(payload, alex))
+    const list = await restCall('GET', `foods?depth=0&where[id][equals]=${id}${select}`, { cookie })
+    return list.body.docs[0].perUnit
+  }
+  const figuresOf = async (food: Food) => {
+    const id = food.id
+    const { body } = await getPerUnit(alex, String(id))
+    const { name: _name, isCombo: _isCombo, ...endpoint } = body[String(id)]!
+    return { list: await listed(food), endpoint }
+  }
+
+  it('a plain food made a combo has the figures of its components, not its old ones', async () => {
+    const part = await plain('List Part')
+    const flipped = await plain('List Flipped', { ...MACROS, calories: 777 })
+    await payload.update({
+      collection: 'foods',
+      id: flipped.id,
+      data: { isCombo: true, components: [{ food: part.id, qty: 1.5 }] },
+    })
+
+    const figures = { calories: 150, protein: 15, carbs: 30, fat: 7.5, fiber: 6 }
+    expect(await figuresOf(flipped)).toEqual({ list: figures, endpoint: figures })
+  })
+
+  it('a read that leaves out a field the figures need gives none, not zeros', async () => {
+    const part = await plain('List Select Part')
+    const combo = await payload.create({
+      collection: 'foods',
+      data: { name: 'List Select Combo', isCombo: true, components: [{ food: part.id, qty: 2 }] },
+    })
+
+    for (const [food, select] of [
+      [part, '&select[name]=true&select[perUnit]=true'],
+      [part, '&select[macros]=false'],
+      [part, '&select[macros][fiber]=false'],
+      [combo, '&select[isCombo]=false'],
+      [combo, '&select[components]=false'],
+      [combo, '&select[components][qty]=false'],
+    ] as const) {
+      expect.soft(await listed(food, select), `${food.name} ${select}`).toBeNull()
+    }
+
+    const needed = '&select[isCombo]=true&select[macros]=true&select[components]=true&select[perUnit]=true'
+    expect(await listed(part, needed)).toEqual(MACROS)
+  })
+
+  it('an edited food has its new figures, and so does the combo made of it', async () => {
+    const part = await plain('List Edited')
+    const combo = await payload.create({
+      collection: 'foods',
+      data: { name: 'List Combo', isCombo: true, components: [{ food: part.id, qty: 2 }] },
+    })
+    await payload.update({
+      collection: 'foods',
+      id: part.id,
+      data: { macros: { ...MACROS, calories: 300 } },
+    })
+
+    const edited = { ...MACROS, calories: 300 }
+    const doubled = { calories: 600, protein: 20, carbs: 40, fat: 10, fiber: 8 }
+    expect(await figuresOf(part)).toEqual({ list: edited, endpoint: edited })
+    expect(await figuresOf(combo)).toEqual({ list: doubled, endpoint: doubled })
   })
 })

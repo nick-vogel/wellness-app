@@ -1036,10 +1036,10 @@ export const dailyEndpoints: Endpoint[] = [
       // with overrideAccess: false - so if Foods' read access ever becomes
       // per-member, this batch narrows with it and needs no change here.
       const byId = await perUnitByFoodId(req, [...new Set(ids)])
-      // The food's name rides along for label consumers (the admin's array row
-      // labels, the add picker's macro lines). Every summing consumer iterates
-      // the fixed MACRO_KEYS, so the extra keys are inert to the math. `isCombo`
-      // is for the combo editor, which leaves a nested combo out of its figures.
+      // The food's name rides along for the admin's array row labels. Every
+      // summing consumer iterates the fixed MACRO_KEYS, so the extra keys are
+      // inert to the math. `isCombo` is for the combo editor, which leaves a
+      // nested combo out of its figures.
       return json(
         Object.fromEntries(
           [...byId].map(([id, { food, perUnit }]) => [

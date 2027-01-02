@@ -1,4 +1,5 @@
 import type { ScanPrefill } from '@wellness/open-food-facts'
+import type { formatPerServing } from '@wellness/row-label'
 
 import type { FoodAllergens } from '@/components/allergens'
 import { api } from '@/lib/api'
@@ -27,6 +28,11 @@ export type FoodOption = {
   isCombo?: boolean
   barcode?: string | null
   gramsPerServing?: number | null
+  /**
+   * One serving's macros, a combo's included, worked out by the cms. Absent
+   * while a deploy has this page live before the cms that sends it.
+   */
+  perUnit?: Parameters<typeof formatPerServing>[0] | null
   /** Recorded from Open Food Facts at scan time; derived for a combo. */
   allergens?: FoodAllergens
 }
