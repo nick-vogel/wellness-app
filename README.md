@@ -185,7 +185,7 @@ secrets and real addresses) work for any copy, and run on every pull request and
 a file of the cms image also builds that image, with no login and no push. From
 the comment that says
 "Replace from here down", it deploys the original install, through its own
-Docker Hub account, Dokploy webhooks and a Tailscale tunnel to its database.
+container images, Dokploy webhooks and a Tailscale tunnel to its database.
 Those jobs are off unless the repository variable `DEPLOY_ENABLED` is `true`,
 so a copy with none of their secrets stays green. Replace them with your own
 deploy, and set `DEPLOY_ENABLED` to `true` in the repo's Actions variables to

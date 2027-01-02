@@ -264,8 +264,8 @@ jobs:
 
   # Replace from here down in a fork. The jobs above test the code and work
   # anywhere. The jobs below deploy this project's own install: they migrate
-  # its database over Tailscale, push images to its Docker Hub, redeploy
-  # through Dokploy webhooks and check its live domain.
+  # its database over Tailscale, push its images to GitHub's container registry,
+  # redeploy through Dokploy webhooks and check its live domain.
   #
   # WHO CAN REACH A DEPLOY SECRET. The repo is public, so its logs and artifacts
   # are too, and anyone can open a pull request. These jobs run on `main` alone,
@@ -274,7 +274,9 @@ jobs:
   # a branch that edits this file to print them gets none. A fork's pull request
   # gets no secret from GitHub at all, as long as no workflow here uses
   # pull_request_target or workflow_run. Each secret goes to the steps that use
-  # it, never to a whole job, so an install script sees none.
+  # it, never to a whole job, so an install script sees none. The images go up
+  # with the run's own token, which only the two image jobs may write with, and
+  # which their checkout does not leave on disk.
   # scripts/lib/workflow-guard.test.mjs checks all of this that the file shows.
   #
   # They run only in a repo whose repository variable DEPLOY_ENABLED is
@@ -399,8 +401,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - name: Hide the parts of the secrets
         env:
@@ -412,8 +419,9 @@ jobs:
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push cms image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -430,10 +438,10 @@ jobs:
           build-args: |
             BUILD_SHA=${{ github.sha }}
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/wellness-cms:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/wellness-cms:sha-${{ github.sha }}
-          cache-from: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/wellness-cms:buildcache
-          cache-to: type=registry,ref=${{ secrets.DOCKERHUB_USERNAME }}/wellness-cms:buildcache,mode=max
+            ghcr.io/${{ github.repository_owner }}/wellness-cms:latest
+            ghcr.io/${{ github.repository_owner }}/wellness-cms:sha-${{ github.sha }}
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/wellness-cms:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/wellness-cms:buildcache,mode=max
 
       - name: Trigger Dokploy redeploy (cms)
         env:
@@ -463,8 +471,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - name: Hide the parts of the secrets
         env:
@@ -500,8 +513,9 @@ jobs:
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push site image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -514,8 +528,8 @@ jobs:
           file: apps/site/Dockerfile
           push: true
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/wellness-site:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/wellness-site:sha-${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/wellness-site:latest
+            ghcr.io/${{ github.repository_owner }}/wellness-site:sha-${{ github.sha }}
 
       - name: Trigger Dokploy redeploy (site)
         env:
