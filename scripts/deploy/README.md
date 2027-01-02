@@ -16,8 +16,7 @@ written for a public log: a log line, and an artifact, is open to anyone.
 Secrets of the repository's `production` environment, which only `main` may use:
 
 - `PROD_DATABASE_URL`, `PROD_PAYLOAD_SECRET`, `TS_OAUTH_CLIENT_ID`,
-  `TS_OAUTH_SECRET`, `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`,
-  `DOKPLOY_WEBHOOK_CMS`, `DOKPLOY_WEBHOOK_SITE`.
+  `TS_OAUTH_SECRET`, `DOKPLOY_WEBHOOK_CMS`, `DOKPLOY_WEBHOOK_SITE`.
 - `SITE_URL`: the live origin, `https://` and the domain.
 - `BACKUP_AGE_RECIPIENT`: the public half of an [age](https://age-encryption.org)
   key. The private half never goes to GitHub.

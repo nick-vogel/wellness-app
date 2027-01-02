@@ -125,6 +125,55 @@ const unguardedSecretJobs = (text) =>
     .filter((job) => !job.if || !guardsDeploy(job.if))
     .map((job) => job.name)
 
+const withoutComments = (line) => line.replace(/(^|\s)#.*/, '').trimEnd()
+
+// The scopes listed under the `permissions:` line of a workflow (indent 0) or a
+// job (indent 4), or null when it has none.
+const scopesIn = (lines, indent) => {
+  const at = lines.indexOf(`${' '.repeat(indent)}permissions:`)
+  if (at === -1) return null
+  const rest = lines.slice(at + 1)
+  const end = rest.findIndex((line) => line.search(/\S/) <= indent)
+  return rest.slice(0, end === -1 ? undefined : end).map((line) => line.trim())
+}
+
+/**
+ * Who can write with the run's own token, and whether the deploy guard holds
+ * them. YAML has many ways to write the same permissions, so this reads the one
+ * that the file uses and reports every other as unknown.
+ */
+const tokenWrites = (text) => {
+  const lines = text.split('\n').map(withoutComments).filter(Boolean)
+  const found = lines
+    .filter((line) => /permissions/i.test(line) && !/^(?: {4})?permissions:$/.test(line))
+    .map((line) => `unknown: ${line.trim()}`)
+  const read = (who, scopes, guarded) => {
+    for (const scope of scopes) {
+      if (!/^[a-z-]+: (?:read|write|none)$/.test(scope)) found.push(`unknown: ${scope}`)
+      else if (scope.endsWith('write')) found.push(`${who}: ${scope}${guarded ? '' : ', unguarded'}`)
+    }
+  }
+  const top = scopesIn(lines.slice(0, lines.indexOf('jobs:')), 0)
+  if (top === null) found.push('every job: the default of the repo')
+  read('every job', top ?? [], false)
+  for (const job of readJobs(text).values()) {
+    const scopes = scopesIn(job.body.map(withoutComments).filter(Boolean), 4)
+    read(job.name, scopes ?? [], Boolean(job.if && guardsDeploy(job.if)))
+  }
+  return found
+}
+/** Each line of a job that names checkout and is not followed by `persist-credentials: false`, as this file writes it. */
+const checkoutsThatKeepTheToken = (text, name) => {
+  const lines = readJobs(text).get(name).body.map(withoutComments)
+  return lines
+    .filter((line, i) => /actions\/checkout/i.test(line) &&
+      !(/^ {6}- uses: actions\/checkout@\S+$/.test(line) &&
+        lines[i + 1] === '        with:' && lines[i + 2] === '          persist-credentials: false'))
+    .map((line) => line.trim())
+}
+
+const IMAGE_JOB_WRITES = ['build-cms: packages: write', 'build-site: packages: write']
+
 const MIGRATE_IF = [
   '    if: >-',
   "      ${{ !cancelled() && !failure() && vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main' &&",
@@ -175,6 +224,57 @@ describe('the deploy guard in build-and-deploy.yml', () => {
       assert.deepEqual(job.body.slice(0, steps).filter((line) => /\bsecrets\b/.test(line.replace(/#.*/, ''))), [], job.name)
     }
   })
+
+  // The run's own token can replace the image that production pulls, and no
+  // environment holds it back.
+  it('only the two image jobs can write, to packages alone, and both are guarded', () => {
+    assert.deepEqual(tokenWrites(workflow), IMAGE_JOB_WRITES)
+  })
+
+  it('a job that can write with no deploy guard is caught', () => {
+    const at = workflow.indexOf('  build-cms:')
+    const mutated = workflow.slice(0, at) + workflow.slice(at).replace(`${DEPLOY_ON} && ${ON_MAIN} &&`, '')
+    assert.deepEqual(tokenWrites(mutated), ['build-cms: packages: write, unguarded', IMAGE_JOB_WRITES[1]])
+  })
+
+  for (const [how, lines, says] of [
+    ['as the others', ['    permissions:', '      packages: write'], 'extra: packages: write, unguarded'],
+    ['with its scopes further in', ['    permissions:', '        packages: write'], 'extra: packages: write, unguarded'],
+    ['with its keys further in', ['      permissions:', '        packages: write'], 'unknown: permissions:'],
+    ['on one line', ['    permissions: { packages: write }'], 'unknown: permissions: { packages: write }'],
+    ['over lines in braces', ['    permissions: {', '    packages: write', '    }'], 'unknown: permissions: {'],
+    ['as write-all', ['    permissions: write-all'], 'unknown: permissions: write-all'],
+    ['as an alias', ['    permissions: *image'], 'unknown: permissions: *image'],
+    ['with an alias for a scope', ['    permissions:', '      packages: *level'], 'unknown: packages: *level'],
+    ['with a quoted key', ['    "permissions":', '      packages: write'], 'unknown: "permissions":'],
+  ]) {
+    it(`a new job that can write, written ${how}, is caught`, () => {
+      const mutated = withJobs(['  extra:', ...lines, '    steps: []'])
+      assert.deepEqual(tokenWrites(mutated).filter((line) => !IMAGE_JOB_WRITES.includes(line)), [says])
+    })
+  }
+
+  // With none at the top, a job that names none gets the repo's default, which can be write.
+  it('a workflow that leaves its permissions to the repo, or writes for every job, is caught', () => {
+    const top = /^permissions:\n(?: .*\n)+/m
+    assert.match(workflow, top)
+    assert.deepEqual(tokenWrites(workflow.replace(top, '')), ['every job: the default of the repo', ...IMAGE_JOB_WRITES])
+    assert.deepEqual(tokenWrites(workflow.replace(top, 'permissions:\n  contents: write\n')), ['every job: contents: write, unguarded', ...IMAGE_JOB_WRITES])
+  })
+
+  // By default checkout leaves the token in .git/config, where a package's
+  // install script could read it.
+  it('a job that can write leaves its token out of the checkout', () => {
+    for (const name of ['build-cms', 'build-site']) assert.deepEqual(checkoutsThatKeepTheToken(workflow, name), [], name)
+  })
+
+  for (const uses of ["- uses: 'actions/checkout@v4'", '- uses:  actions/checkout@v4', '- "uses": actions/checkout@v4', '- { uses: Actions/Checkout@v4 }']) {
+    it(`a second checkout that keeps the token is caught: ${uses}`, () => {
+      const at = workflow.indexOf('\n  build-site:')
+      const mutated = workflow.slice(0, at) + workflow.slice(at).replace('    steps:\n', `    steps:\n      ${uses}\n`)
+      assert.deepEqual(checkoutsThatKeepTheToken(mutated, 'build-site'), [uses])
+    })
+  }
 
   it('an unparenthesized || leaves the guard on one branch only, and is caught', () => {
     const mutated = withMigrateIf([
