@@ -19,6 +19,7 @@ let alex: User
 let sam: User
 let tacos: Dinner
 let pizza: Dinner
+let soup: Dinner
 let oats: Food
 let eggs: Food
 let chicken: Food
@@ -64,6 +65,25 @@ const daySnapshot = async (member: User) => {
   return rows.map((r) => ({ id: r.id, food: idOf(r.food), checked: Boolean(r.checked) }))
 }
 
+/** Opens the day, and returns every statement that reached Postgres meanwhile. */
+const stateAndStatements = async (user: User) => {
+  // Every statement reaches Postgres through this method, whoever built it.
+  const { pool } = payload.db as unknown as {
+    pool: { Client: { prototype: { query: (statement: string | { text: string }) => unknown } } }
+  }
+  const query = vi.spyOn(pool.Client.prototype, 'query')
+  try {
+    const state = await getState(user)
+    expect(state.status).toBe(200)
+    const ran = query.mock.calls.map(([statement]) =>
+      typeof statement === 'string' ? statement : statement.text,
+    )
+    return { state, ran }
+  } finally {
+    query.mockRestore()
+  }
+}
+
 describe('daily endpoints (per-member answers + state)', () => {
   beforeAll(async () => {
     payload = await getPayload({ config: await config })
@@ -85,6 +105,7 @@ describe('daily endpoints (per-member answers + state)', () => {
     })
     tacos = await payload.create({ collection: 'dinners', data: { name: 'Endpoint Tacos' } })
     pizza = await payload.create({ collection: 'dinners', data: { name: 'Endpoint Pizza' } })
+    soup = await payload.create({ collection: 'dinners', data: { name: 'Endpoint Soup' } })
     oats = await payload.create({
       collection: 'foods',
       data: {
@@ -245,20 +266,7 @@ describe('daily endpoints (per-member answers + state)', () => {
   })
 
   it('state: a settled day is read once, with no count and no template rows (wellness#222)', async () => {
-    // Every statement reaches Postgres through this method, whoever built it.
-    const { pool } = payload.db as unknown as {
-      pool: { Client: { prototype: { query: (statement: string | { text: string }) => unknown } } }
-    }
-    const query = vi.spyOn(pool.Client.prototype, 'query')
-    let ran: string[]
-    try {
-      expect((await getState(alex)).status).toBe(200)
-      ran = query.mock.calls.map(([statement]) =>
-        typeof statement === 'string' ? statement : statement.text,
-      )
-    } finally {
-      query.mockRestore()
-    }
+    const { ran } = await stateAndStatements(alex)
     expect(ran.filter((text) => text.includes('from "member_days"'))).toHaveLength(1)
     expect(ran.filter((text) => /\bcount\(/i.test(text))).toEqual([])
     expect(ran.filter((text) => text.includes('"meal_day_templates_rows"'))).toEqual([])
@@ -469,6 +477,43 @@ describe('daily endpoints (per-member answers + state)', () => {
     expect(riceRows[0].qty).toBe(1.5)
     // Same macros as two flat rows: 1.5 x 200 kcal + 2 x 70 kcal.
     expect(state.body.totals.planned.calories).toBe(1.5 * 200 + 2 * 70)
+  })
+
+  it('a meal lists its rows last-planned first on every build, even in one millisecond (wellness#242)', async () => {
+    const meal = [eggs, chicken, rice, oats]
+    for (const withGate of [true, false]) {
+      await payload.create({
+        collection: 'meal-day-templates',
+        data: {
+          member: sam.id,
+          dinner: soup.id,
+          withGate,
+          rows: meal.map((food) => ({ mealSlot: '1', food: food.id, qty: 1 })),
+        },
+      })
+    }
+    const lastPlannedFirst = ['Endpoint Oats', 'Endpoint Rice', 'Endpoint Chicken', 'Endpoint Eggs']
+
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() })
+    try {
+      for (const gateAnswer of ['yes', 'no']) {
+        await postAnswers(sam, { dinner: soup.id, gateAnswer })
+        const rows = (await getState(sam)).body.rows as StateRow[]
+        expect(rows.map((r) => r.food.name)).toEqual(lastPlannedFirst)
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a rebuild replaces a whole day with one delete and one insert (wellness#242)', async () => {
+    await postAnswers(sam, { dinner: soup.id, gateAnswer: 'no' })
+    await getState(sam)
+    await postAnswers(sam, { dinner: soup.id, gateAnswer: 'yes' })
+    const { state, ran } = await stateAndStatements(sam)
+    expect(state.body.rows).toHaveLength(4)
+    expect(ran.filter((text) => /delete from "?check_offs"?\s/i.test(text))).toHaveLength(1)
+    expect(ran.filter((text) => /insert into "?check_offs"?\s/i.test(text))).toHaveLength(1)
   })
 
   it('rejects a bad gateAnswer', async () => {

@@ -639,48 +639,33 @@ const regenerateIfStale = async (
         .values(),
     ]
 
-    // A row logged in calories mode has a null slot, so it never matches a
-    // template identity: the template's own row for that food is still
-    // inserted beside it. Both are true, one was planned and one was logged.
-    const existing = await memberRows(req, lockedDay.date)
-    const checkedByIdentity = new Map(
-      existing
-        .filter((row) => row.checked)
-        .map((row) => [identityKey(row.mealSlot, idOf(row.food)), row]),
-    )
-
-    // AC 11: delete the member's unchecked rows...
-    await req.payload.delete({
-      collection: 'check-offs',
-      where: {
-        and: [
-          { member: { equals: req.user!.id } },
-          { date: { equals: lockedDay.date } },
-          { checked: { not_equals: true } },
-        ],
-      },
-      req,
-      overrideAccess: false,
-    })
-
-    // ...insert incoming items except where an existing CHECKED row matches
-    // the identity (that row stays and satisfies it, no duplicate). Checked
-    // rows with no match in the new variant also stay - they were eaten.
-    for (const item of incoming) {
-      if (checkedByIdentity.has(identityKey(item.mealSlot, item.food))) continue
-      await req.payload.create({
-        collection: 'check-offs',
-        data: {
-          member: req.user!.id,
-          date: lockedDay.date,
-          mealSlot: item.mealSlot as CheckOff['mealSlot'],
-          food: item.food as Food['id'],
-          qty: item.qty,
-          checked: false,
-        },
-        req,
-        overrideAccess: false,
+    // AC 11: the member's unchecked rows go, and the plan's rows come in beside
+    // the checked ones. Two statements, not payload.delete and payload.create,
+    // which each run about five queries for every row (wellness#242). They skip
+    // CheckOffs' access rules and hooks, so the member is written out in both,
+    // and every row is one those hooks pass: a food, no override, a template's
+    // own slot and amount.
+    const db = await transactionDb(req, 'regeneration')
+    await db.execute(sql`
+      delete from check_offs
+      where member_id = ${req.user!.id} and date = ${lockedDay.date} and checked is not true
+    `)
+    if (incoming.length > 0) {
+      // A meal shows its newest row first, so the rows are one millisecond
+      // apart: with one shared time their order would change between builds.
+      const now = Date.now()
+      const values = incoming.map(({ mealSlot, food, qty }, index) => {
+        const addedAt = new Date(now - (incoming.length - 1 - index)).toISOString()
+        return sql`(${req.user!.id}, ${lockedDay.date}, ${mealSlot}, ${food}, ${qty}, ${addedAt}, ${addedAt})`
       })
+      // A row still in the plan's place was eaten, perhaps ticked a moment ago:
+      // it stays and stands for the plan's row. One logged in calories mode has
+      // no slot, so it never conflicts and the plan's row is added beside it.
+      await db.execute(sql`
+        insert into check_offs (member_id, date, meal_slot, food_id, qty, created_at, updated_at)
+        values ${sql.join(values, sql`, `)}
+        on conflict (member_id, date, meal_slot, food_id) do nothing
+      `)
     }
 
     // Stamp via the out-of-band context signal. The flag is removed right
@@ -1106,11 +1091,11 @@ export const dailyEndpoints: Endpoint[] = [
       try {
         // Serialize against REGENERATION, not just against another add. The
         // upsert alone makes add-vs-add safe, but regeneration DELETEs this
-        // member's unchecked rows and re-creates the template's rows under the
+        // member's unchecked rows and inserts the template's rows under the
         // member-day lock. Without taking that same lock, an add can commit
         // between regeneration's DELETE (which cannot see the uncommitted row
-        // under READ COMMITTED) and its re-create, whose duplicate guard then
-        // throws and 500s the daily view.
+        // under READ COMMITTED) and its INSERT, which then keeps the added row
+        // and drops the plan's amount of that food.
         const day = await findMyDay(req, date)
         if (day) await lockMemberDayRow(req, day.id)
 
