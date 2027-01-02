@@ -22,8 +22,8 @@ import { doneOrQueued } from './helpers/overlap'
 // the caller themself (second device, double-fired GET) - the other member
 // cannot reach it at all. Two scenarios:
 //   1. Two concurrent state GETs from the same member -> both 200, exactly
-//      one generated set of rows (an unserialized double regeneration would
-//      double-insert and trip the check-off identity index, 500ing one GET).
+//      one generated set of rows (an unserialized double regeneration could
+//      replace the rows one GET has just answered with).
 //   2. A held lock blocks a second regeneration until commit; the blocked
 //      GET then re-checks staleness under the lock and skips (no row churn).
 
@@ -88,8 +88,8 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
 
     // Both GETs see the stale (never-generated) stamp and race to
     // regenerate. The row lock serializes them; the loser re-checks under
-    // the lock and skips. Without the lock, both would insert and the
-    // second would trip the (member, date, mealSlot, food) unique index.
+    // the lock and skips. Without the lock, the second could delete the
+    // first one's rows and insert its own.
     const [a, b] = await Promise.all([getState(alex), getState(alex)])
     expect(a.status).toBe(200)
     expect(b.status).toBe(200)
@@ -162,6 +162,47 @@ describe('same-member regeneration concurrency (spec AC 10)', () => {
     const rowsAfter = await rowsToday(alex)
     expect(rowsAfter.map((r) => r.id).sort()).toEqual(rowsBefore.map((r) => r.id).sort())
     expect((await myDayInDb(alex))?.generatedFor?.generated).toBe(true)
+  })
+
+  it('a tick that lands while the day is rebuilt is kept, and the day opens (wellness#242)', async () => {
+    const day = await myDayInDb(alex)
+    await payload.update({
+      collection: 'member-days',
+      id: day!.id,
+      data: {},
+      user: alex,
+      overrideAccess: false,
+      context: {
+        setMemberDayStamp: { dinner: null, gateAnswer: null, generated: false },
+      },
+    })
+    const [ticked, other] = await rowsToday(alex)
+
+    const tick = await createLocalReq({ user: alex }, payload)
+    await initTransaction(tick)
+    let res: Awaited<ReturnType<typeof getState>>
+    try {
+      await payload.update({
+        collection: 'check-offs',
+        id: ticked.id,
+        data: { checked: true },
+        depth: 0,
+        req: tick,
+        overrideAccess: false,
+      })
+      // The rebuild still sees the row unchecked, and its delete waits for the tick.
+      const rebuild = getState(alex)
+      expect(await doneOrQueued(payload, rebuild)).toBe(false)
+      await commitTransaction(tick)
+      res = await rebuild
+    } finally {
+      await killTransaction(tick)
+    }
+
+    expect(res.status).toBe(200)
+    expect(res.body.rows).toHaveLength(2)
+    expect(res.body.rows).toContainEqual(expect.objectContaining({ id: ticked.id, checked: true }))
+    expect(res.body.rows.map((r) => r.id)).not.toContain(other.id)
   })
 
   it('a racing answers re-tap cannot erase a stamp committed under the lock', async () => {
