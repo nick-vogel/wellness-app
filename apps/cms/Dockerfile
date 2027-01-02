@@ -38,13 +38,17 @@ ENV BUILD_SHA=$BUILD_SHA
 # Only a later build in the same folder reads .next/cache, and the image never
 # builds again. It goes in this RUN, because a later one would leave it in the
 # build cache the deploy pushes. .next moves out of /repo so the runner can copy
-# it once, with its own owner.
-RUN pnpm build && rm -rf .next/cache && mv .next /next-build
+# it once, with its own owner. The modules go too: the runner takes them from
+# deps, and copying them from here would store them again.
+RUN pnpm build && rm -rf .next/cache node_modules && mv .next /next-build
 
 FROM base AS runner
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
-COPY --from=builder /repo /repo
+# The modules get a layer of their own, straight from deps, so a deploy that
+# changes only code reuses it. From builder they would be new on every deploy.
+COPY --from=deps /repo /repo
+COPY --from=builder /repo/apps/cms /repo/apps/cms
 WORKDIR /repo/apps/cms
 # Non-root at runtime. node needs write access to Next's runtime cache only
 # (no media in this app - v1 has no uploads). Not a RUN chown: that stores every
