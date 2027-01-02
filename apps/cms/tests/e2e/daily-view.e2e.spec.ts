@@ -454,6 +454,68 @@ test('v2: add an ad-hoc item, and open a combo from its badge', async ({ browser
   await ctx.close()
 })
 
+/**
+ * What a picker row says and how tall it is the moment it is first in the page,
+ * before anything that loads later can add to it. Ask before the picker opens.
+ */
+const watchFirstRow = async (page: Page, name: string) => {
+  const seen = await page.evaluateHandle((name) => {
+    const first: { row?: { text: string; height: number } } = {}
+    const observer = new MutationObserver(() => {
+      const row = [...document.querySelectorAll<HTMLElement>('[role="dialog"] li')].find((li) =>
+        li.innerText.includes(name),
+      )
+      if (!row) return
+      observer.disconnect()
+      first.row = { text: row.innerText, height: row.offsetHeight }
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+    return first
+  }, name)
+  return () => seen.evaluate((first) => first.row)
+}
+
+// wellness#262: the figures came in a second answer, which grew every row under
+// the finger, and the page then kept them until it was reloaded.
+test('the Add list opens with its figures, and the next open has the edited ones', async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext({ viewport: PHONE })
+  const alex = await enrollAndLand(ctx, 'alex@example.com')
+  await deleteFixturesByPrefix(alex, PREFIX)
+  await provisionOwnDay(alex)
+  const macros = { calories: 100, protein: 10, carbs: 5, fat: 2, fiber: 1 }
+  const part = await createFood(alex, { name: 'DV Part', macros })
+  await createFood(alex, {
+    name: 'DV Combo',
+    isCombo: true,
+    components: [{ food: part, qty: 2 }],
+  })
+  await gotoHydrated(alex, `${SITE_URL}/`)
+
+  const dialog = alex.getByRole('dialog', { name: 'Add an item' })
+  const row = (name: string) => dialog.getByRole('listitem').filter({ hasText: name })
+  const first = await watchFirstRow(alex, 'DV Combo')
+  await alex.getByTestId('add-item').click()
+  await expect(row('DV Combo')).toContainText('200 cal 20P 8NC 4F per serving')
+  expect(await first()).toEqual(
+    await row('DV Combo').evaluate((li: HTMLElement) => ({
+      text: li.innerText,
+      height: li.offsetHeight,
+    })),
+  )
+
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await api(alex, `/api/foods/${part}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ macros: { ...macros, calories: 300 } }),
+  })
+  await alex.getByTestId('add-item').click()
+  await expect(row('DV Part')).toContainText('300 cal 10P 4NC 2F per serving')
+  await expect(row('DV Combo')).toContainText('600 cal 20P 8NC 4F per serving')
+  await ctx.close()
+})
+
 // Editable macro targets (Asana 1216565566592280): the /account page edits your
 // OWN targets, and the day's target comparisons move with them. The value is
 // asymmetric on purpose (not a doubling of anything on screen), so a

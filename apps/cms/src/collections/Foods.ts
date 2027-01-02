@@ -10,7 +10,7 @@ import type { Food } from '@/payload-types'
 import { idOf } from '../lib/idOf'
 import { listUses } from '../lib/listUses'
 import { lockForDelete, lockRow } from '../lib/lockRow'
-import { comboPerUnit, netCarbs } from '../lib/macros'
+import { comboPerUnit, MACRO_KEYS, netCarbs, type MacroSet } from '../lib/macros'
 import { worstAllergenStatus } from '../lib/openFoodFacts'
 import { STATUS_OPTIONS } from './Scans'
 
@@ -79,7 +79,7 @@ const resolveComponents = async (
 const lookups = new WeakMap<object, ReturnType<typeof resolveComponents>>()
 
 /**
- * One lookup for the gluten, dairy and netCarbs hooks of one combo read.
+ * One lookup for the gluten, dairy, netCarbs and perUnit hooks of one combo read.
  *
  * Payload starts a document's field hooks together and hands each the same
  * `doc`, so the first starts the lookup and the others join it. It is dropped
@@ -93,6 +93,24 @@ const componentsOf = (doc: Partial<Food>, req: PayloadRequest) => {
   lookups.set(doc, lookup)
   return lookup
 }
+
+/**
+ * One unit's macros. A combo's come from its components only: a food that was
+ * plain before keeps its old macros in the database, and they are not its own.
+ */
+const perUnitOf = async (doc: Partial<Food>, req: PayloadRequest): Promise<MacroSet> => {
+  const components = doc.isCombo ? await componentsOf(doc, req) : []
+  return comboPerUnit(
+    doc,
+    components.flatMap(({ food, qty }) => (food ? [{ food, qty }] : [])),
+  )
+}
+
+/** A `select` can leave out what the figures need. Such a field is undefined, an empty one null. */
+const readForFigures = ({ isCombo, components, macros }: Partial<Food>): boolean =>
+  isCombo
+    ? Boolean(components?.every(({ food, qty }) => food !== undefined && qty !== undefined))
+    : isCombo !== undefined && MACRO_KEYS.every((key) => macros?.[key] !== undefined)
 
 export const Foods: CollectionConfig = {
   slug: 'foods',
@@ -478,19 +496,22 @@ export const Foods: CollectionConfig = {
       },
       hooks: {
         afterRead: [
-          async ({ data, req }) => {
-            if (!data) return null
-            if (!data.isCombo) {
-              return netCarbs({
-                carbs: data.macros?.carbs ?? 0,
-                fiber: data.macros?.fiber ?? 0,
-              })
-            }
-            const resolved = (await componentsOf(data, req)).flatMap(
-              ({ food, qty }) => (food ? [{ food, qty }] : []),
-            )
-            return netCarbs(comboPerUnit({ isCombo: true }, resolved))
-          },
+          async ({ data, req }) => (data ? netCarbs(await perUnitOf(data, req)) : null),
+        ],
+      },
+    },
+    {
+      // For the site's "Add an item" list, which sums nothing itself. Computed,
+      // never stored (Decision 1). The admin has macroSummary for this, so the
+      // field is left out of its forms, columns and filters. Null, never zeros,
+      // when the read left out a field it needs.
+      name: 'perUnit',
+      type: 'json',
+      virtual: true,
+      admin: { disabled: true },
+      hooks: {
+        afterRead: [
+          async ({ data, req }) => (data && readForFigures(data) ? perUnitOf(data, req) : null),
         ],
       },
     },

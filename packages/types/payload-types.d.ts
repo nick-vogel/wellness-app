@@ -252,6 +252,15 @@ export interface Food {
    * Carbs minus fiber, floored at zero. Computed per unit.
    */
   netCarbs?: number | null;
+  perUnit?:
+    | {
+        [k: string]: unknown;
+      }
+    | unknown[]
+    | string
+    | number
+    | boolean
+    | null;
   updatedAt: string;
   createdAt: string;
 }
@@ -809,6 +818,7 @@ export interface FoodsSelect<T extends boolean = true> {
       };
   isGatingFood?: T;
   netCarbs?: T;
+  perUnit?: T;
   updatedAt?: T;
   createdAt?: T;
 }

@@ -28,7 +28,7 @@ export type ResolvedComponent = {
 
 export const zeroMacros: MacroSet = { calories: 0, protein: 0, carbs: 0, fat: 0, fiber: 0 }
 
-const MACRO_KEYS = Object.keys(zeroMacros) as (keyof MacroSet)[]
+export const MACRO_KEYS = Object.keys(zeroMacros) as (keyof MacroSet)[]
 
 const scale = (m: MacroSet, factor: number): MacroSet => {
   const out = { ...zeroMacros }
